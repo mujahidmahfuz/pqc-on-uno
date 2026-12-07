@@ -6,6 +6,7 @@ authors:
   - family-names: "ISLAM MUJAHIDUL"
     given-names: "MAHFUZ"
 version: "0.1.0"
+doi: 10.5281/zenodo.24938804
 date-released: "2026-12-07"
 license: MIT
 repository-code: "https://github.com/mujahidmahfuz/pqc-on-uno"

@@ -1,5 +1,7 @@
 # PQC on the Arduino UNO
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24938804.svg)](https://doi.org/10.5281/zenodo.24938804) **v0.1.0**: Post-Quantum Cryptography on the Arduino UNO R3 (2 KB RAM)
+
 **Can the NIST post-quantum standards run on a chip with 2 KB of RAM?**
 This repository records an attempt to run every NIST PQC parameter set on an Arduino UNO R3 (ATmega328P, 8-bit, 16 MHz, 2 048 B RAM, 32 KB flash, 1 KB EEPROM, no FPU, no hardware RNG), and says honestly which ones work, which do not, and why.
 
