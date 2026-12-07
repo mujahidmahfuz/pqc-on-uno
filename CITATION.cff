@@ -3,8 +3,8 @@ message: "If you use this work, please cite it as below."
 title: "Post-Quantum Cryptography on the Arduino UNO R3 (2 KB RAM)"
 type: software
 authors:
-  - family-names: "ISLAM MUJAHIDUL"
-    given-names: "MAHFUZ"
+  - family-names: "ISLAM"
+    given-names: "MUJAHIDUL"
 version: "0.1.0"
 doi: 10.5281/zenodo.24938804
 date-released: "2026-12-07"
