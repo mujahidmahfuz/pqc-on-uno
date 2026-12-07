@@ -1,0 +1,120 @@
+ML-KEM-1024 — EXPLAINED IN PLAIN WORDS
+=======================================
+(A short, no-jargon guide. If you are not a tech person, start here.)
+
+
+WHAT IS THIS, IN ONE SENTENCE?
+------------------------------
+It is the STRONGEST version of our quantum-proof secret-code system, running on
+a tiny $5 computer chip — even though the secret message is too big to fit on
+the chip at all.
+
+
+HOW IS IT DIFFERENT FROM ML-KEM-768?
+------------------------------------
+Same idea, turned up to maximum strength.
+
+  - ML-KEM-512  = strong.
+  - ML-KEM-768  = stronger.
+  - ML-KEM-1024 = strongest. (This one. Top security level.)
+
+Think of it like the thickness of a vault door. All three doors keep thieves
+out. This one is the thickest. The price of a thicker door is that everything is
+bigger and heavier — and that is exactly what made it hard.
+
+
+THE "LOCKBOX" STORY (a quick refresher)
+---------------------------------------
+Two people want to share a secret without ever meeting:
+
+  1. The receiver shows everyone their open padlock. (the "public key")
+  2. The sender puts a random secret in a box, snaps the padlock shut, and
+     ships the locked box. (the "ciphertext")
+  3. Only the receiver has the matching key, so only they can open it.
+  4. Both sides now hold the exact same 32-byte secret. Nobody watching the
+     shipment ever saw it.
+
+If both secrets match, it worked.
+
+
+THE BIG PROBLEM (and it was a real one)
+---------------------------------------
+The locked box for this strongest version is 1568 bytes.
+
+The Arduino chip has almost nowhere to put it:
+  - Its little storage drawer (EEPROM) holds only 1024 bytes.
+  - Its work desk (RAM) is basically full already with the math.
+
+So the box was about 550 bytes too big to store ANYWHERE on the chip. Not a
+"tuck the corner in" problem like the 768 version — this box simply does not
+fit in the house.
+
+  The clever fix: DON'T store the whole box on the chip at all.
+  Send it out over the USB cable, one small piece at a time, to the PC.
+  The PC just holds onto the pieces like a mailbox or a post office — it does
+  NONE of the secret math. When the chip needs the box back to open it, it asks
+  the PC "next piece, please" over and over, and rebuilds it a sliver at a time.
+
+  This is actually how real secret messaging works anyway: the locked box
+  travels down a wire from sender to receiver. The PC is just playing the role
+  of "the wire."
+
+
+DID IT WORK ON THE TINY CHIP?
+-----------------------------
+YES. On 2026-07-14 it ran fully on a real Arduino UNO R3 and passed.
+
+  - Both sides produced the SAME secret. (Result: "ALL PASS".)
+  - The chip did ALL the secret math itself. The PC only carried the box.
+  - Locking took about 3 seconds; unlocking about 3.8 seconds (slower because
+    the box had to be shipped back over the cable, piece by piece, twice).
+
+
+THE BUMPY ROAD (honest notes)
+-----------------------------
+Getting the "PASS" was not smooth. The chip's math was actually correct the
+whole time — but the little helper program on the PC (the mailbox) had bugs:
+
+  - At first we watched it through the wrong window (the "Serial Monitor"),
+    which can only WATCH — it cannot hand the box pieces back. So the chip sat
+    there asking "next piece? next piece?" and nobody answered.
+  - Then the mailbox program accidentally threw away the box's pieces and stored
+    an empty box, so unlocking failed.
+  - Then a tiny dash character in a status message crashed the mailbox program
+    (a language/keyboard-setting quirk on this computer).
+
+Once all three PC-side hiccups were fixed, the very first clean try passed. The
+lesson: when a phone call fails, sometimes the problem is the phone line, not
+the person talking.
+
+
+THE SHORT SCORECARD
+-------------------
+  Runs on a real Arduino UNO?              YES
+  Chip does the secret math itself?        YES (PC only carries the box)
+  Both sides get the same secret?          YES
+  Highest security level of the family?    YES (this is the strongest one)
+  Quantum-computer proof?                  YES (official NIST standard)
+  Box too big to fit on the chip?          YES — solved by streaming it out
+
+  Bottom line: the STRONGEST quantum-safe lockbox now works on a coffee-priced
+  chip, even though the box is bigger than the chip's entire storage. With this,
+  the whole ML-KEM family (512, 768, 1024) runs on the Arduino.
+
+
+HOW TO RUN IT (important — read this!)
+--------------------------------------
+This test needs the PC "mailbox" program, NOT the Arduino Serial Monitor.
+
+  1. Upload ML_KEM_1024.ino to the Arduino.
+  2. CLOSE the Serial Monitor. (It hogs the connection and can't pass the box.)
+  3. On the PC, run:   python host_ct_relay.py COM3
+     (use whatever COM port your Arduino shows).
+  4. Watch the results in THAT program's window. It ends with:
+        RESULT ALL PASS: K_enc == K_dec
+
+
+WANT THE TECHNICAL VERSION?
+---------------------------
+See README.txt in this same folder for the byte-by-byte details, memory map,
+the streaming protocol, and the file list.

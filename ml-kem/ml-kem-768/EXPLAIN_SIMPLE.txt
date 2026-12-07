@@ -1,0 +1,103 @@
+ML-KEM-768 — EXPLAINED IN PLAIN WORDS
+======================================
+(A short, no-jargon guide. If you are not a tech person, start here.)
+
+
+WHAT IS THIS, IN ONE SENTENCE?
+------------------------------
+It is a way for a tiny $5 computer chip to lock and unlock secret
+messages so safely that even a future quantum computer cannot break it.
+
+
+WHY DOES IT MATTER?
+-------------------
+Today's secret codes (the little padlock in your browser) will one day
+be crackable by quantum computers. The world's security experts (a US
+agency called NIST) picked a set of new, quantum-proof codes to replace
+them. ML-KEM-768 is one of those official new codes.
+
+The catch: those new codes are big and hungry. They were designed for
+big computers. The whole point of THIS project is to prove they can also
+run on a tiny Arduino chip — a chip smaller than a stick of gum, with
+less memory than a single photo uses.
+
+
+THE "LOCKBOX" STORY (how it actually works)
+-------------------------------------------
+Think of sending a secret. There are two people:
+
+  - The RECEIVER has a special lock and its matching key.
+  - The SENDER wants to send a secret without ever meeting the receiver.
+
+  1. The receiver publishes their open padlock for anyone to grab.
+     (This is the "public key" — safe to show everyone.)
+
+  2. The sender puts a random secret in a box, snaps the padlock shut,
+     and mails the locked box back.
+     (The locked box is the "ciphertext.")
+
+  3. Only the receiver has the real key, so only they can open the box
+     and see the secret.
+
+  4. Now both sides share the same secret number — and nobody watching
+     the mail ever saw it. They can use it to scramble their real chat.
+
+That shared secret is 32 bytes long. Both sides end up with the exact
+same 32 bytes. If they match, it worked.
+
+
+DID IT WORK ON THE TINY CHIP?
+-----------------------------
+YES. On 2026-07-14 it ran fully on a real Arduino UNO R3 and passed.
+
+  - Both sides produced the SAME secret. (Result: "ALL PASS".)
+  - The chip did ALL the math itself. No PC helped with the secret part.
+  - It even proved it can spot a tampered box and refuse it.
+
+
+THE HARD PART (why this was tricky)
+-----------------------------------
+The Arduino is TINY. Picture a desk with almost no room to work.
+
+  - Its "desk space" (RAM) is only about 2 KB. A single emoji is bigger.
+  - The locked box (ciphertext) is 1088 bytes.
+  - The chip's storage drawer (EEPROM) only holds 1024 bytes.
+
+So the locked box was 64 bytes too big to fit in the drawer! Like a
+letter that won't fit in the mailbox by just a corner.
+
+  The fix: put most of the box in the drawer, and tuck the last little
+  64-byte corner onto the desk itself. Simple, and it works.
+
+We also used a clever trick to reuse the same scratch paper for two jobs
+instead of grabbing new paper, which saved just enough room to finish.
+
+
+HOW FAST WAS IT?
+----------------
+On the little 16 MHz chip:
+
+  - Unlocking a box (decapsulation) took about 1.8 seconds.
+
+That is slow compared to your laptop (which does it in a blink), but for
+a chip this small, doing quantum-proof math at all is the win. It is not
+meant to be fast — it is meant to be POSSIBLE.
+
+
+THE SHORT SCORECARD
+-------------------
+  Runs on a real Arduino UNO?            YES
+  Chip does the secret math itself?      YES (no PC cheating)
+  Both sides get the same secret?        YES
+  Catches a tampered message?            YES
+  Quantum-computer proof?                YES (official NIST standard)
+  Memory left to spare?                  Very little — but enough.
+
+  Bottom line: a full quantum-safe lockbox, running on a chip that costs
+  about as much as a cup of coffee. Mission accomplished for this one.
+
+
+WANT THE TECHNICAL VERSION?
+---------------------------
+See README.txt in this same folder for the byte-by-byte details,
+memory map, and file list.

@@ -1,0 +1,10 @@
+fips202.c:68:13:keccak_f1600	92	static
+fips202.c:111:6:keccak_absorb_raw	32	static
+fips202.c:124:6:keccak_squeeze_raw	33	static
+fips202.c:137:6:shake128_inc_init	2	static
+fips202.c:139:6:shake128_absorb_once	5	static
+fips202.c:144:6:shake128_inc_ctx_release	2	static
+fips202.c:146:6:shake128_squeezeblocks	2	static
+fips202.c:152:6:shake256	365	static
+fips202.c:168:6:sha3_256	221	static
+fips202.c:175:6:sha3_512	221	static

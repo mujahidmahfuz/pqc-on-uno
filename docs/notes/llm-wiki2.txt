@@ -1,0 +1,1435 @@
+# llm-wiki2 — Living Log of Work Done
+
+---
+
+## Session: 2026-08-31 — PQC-Restore Proposal, WP1 Complete
+
+New research track started: PQC-Restore (proposal.doc, in
+new-work(8-29-2026 onward)/), a follow-on proposal to make PQC execution on
+this same hardware resumable across power interruption, not just possible.
+Structured as 5 Work Packages (WP1 profiling, WP2 state decomposition, WP3
+secure checkpoint protocol, WP4 adaptive checkpointing, WP5 fault
+evaluation), each its own folder under 02-PQC-Restore/, worked one at a
+time, ML-KEM-512 only for now (user instruction). WP0-baseline/ is the
+NW-1..NW-4-fixed, hardware-confirmed ML-KEM-512 from the timing-leak track
+— the correct starting point for a reliability project.
+
+**WP1 (execution profiling) — DONE, real hardware, correct.** Built a
+sketch that calls the WP0 baseline's own internal functions directly (same
+body-include trick as the earlier diagnostic sketches) with a timing +
+keccak-call-count checkpoint between each of ~29 phases, plus a running
+stack high-water-mark using the project's own established paint-the-RAM
+method. Ran on the real UNO R3: `K match: PASS`. True compute time (sum of
+phase times, excludes the instrumentation's own print overhead): ENC
+~1.72s/28 keccak calls, DEC ~1.03s/28 keccak calls. [CORRECTED
+2026-08-31 while building WP4: the original ENC figure (~1.84s) had a
+transcription error; re-verified twice from raw data, true value is
+~1.72s — see WP1_FINDINGS.md's correction note. DEC figure was already
+correct.]
+
+Two findings beyond the raw numbers, both direct inputs to WP2/WP3:
+  1. EEPROM checkpoint-relevant write cost is DATA-DEPENDENT and can vary
+     by ~31x (12.5ms vs 389ms for two same-sized 320B writes) because
+     `eeprom_update_byte()` skips the byte-level write when the value is
+     unchanged. Matters directly for WP3's checkpoint-write cost and WP4's
+     adaptive-checkpoint cost model — neither can assume a fixed write cost.
+  2. The profiling harness itself consumed 100% of the chip's spare stack
+     margin (measured 0B headroom) starting at its very first noise-
+     sampling call and staying pinned there the rest of the run — the
+     SAME lesson as Problem NW-6 in the timing-leak track (a measurement/
+     test tool competing for the same tight stack budget as the crypto
+     under test), recurring here for a profiling tool instead of a test
+     harness. Flagged as a hard constraint for WP3: any code added to the
+     production path needs its own stack budget checked the same way.
+
+Full writeup: 02-PQC-Restore/WP1-execution-profiling/WP1_FINDINGS.md (raw
+Serial capture in WP1_raw_output.txt in the same folder).
+
+Next: WP2 (state decomposition) — classify every live piece of state at
+each of WP1's phase boundaries as SAVE / REGENERATE / RECOMPUTE / DISCARD.
+
+**WP1 deliverable**: WP1_Execution_Profiling_Report.docx written up in the
+project's established report style and delivered to the user.
+
+**WP2 (state decomposition) — DONE, same day.** Pure analysis/design work
+(no hardware needed — classifies state WP1 already measured). Four
+headline results, all direct inputs to WP3:
+  1. Decapsulation needs ZERO new persistent state — sk (flash) and ct
+     (EEPROM) are already durable, so every decapsulation phase is pure
+     RECOMPUTE from already-safe inputs. The whole checkpointing problem
+     for ML-KEM-512 is an ENCAPSULATION problem, not a decapsulation one.
+  2. Encapsulation's minimum SAVE set is ~34 bytes: the 32-byte random
+     input `m` plus a ~2-byte phase/loop-index marker. Everything else in
+     the ~1.5KB working set is REGENERATE (from m + pk) or RECOMPUTE
+     (pure arithmetic on regenerated values) — ~2% of the working set
+     actually needs protecting.
+  3. `K` (final shared secret) and `K'`/`r'` (decapsulation's versions)
+     are DISCARD — must never be written to persistent storage under any
+     circumstance, checkpoint or otherwise.
+  4. The ciphertext's own EEPROM region already functions as a partial,
+     free checkpoint of encapsulation's RECOMPUTE-category progress, for
+     free, because of WP1's own EEPROM-write-cost finding.
+Full writeup: 02-PQC-Restore/WP2-state-decomposition/WP2_STATE_DECOMPOSITION.md.
+
+Next: WP3 — design the actual checkpoint record (integrity, freshness,
+anti-rollback, atomicity) for that ~34-byte SAVE set.
+
+**WP3 (secure checkpoint protocol) — implementation complete, same day,
+PC-verified, hardware run pending.** First WP requiring real code, not
+just analysis. Design: keys derived from `z` (not `sk` — cheaper to
+absorb, and doesn't spend exposure of the more critical secret) via
+domain-separated SHA3-256; per-checkpoint keystream (not a fixed mask —
+avoids a two-time-pad weakness) for confidentiality; a plain prefix-MAC
+for integrity (safe specifically because it's SHA3, not SHA-2 — no
+length-extension issue); A/B ping-pong EEPROM slots with a monotonic
+sequence number for atomicity and rollback-preference, with an HONEST
+stated limit (detects local tampering, cannot defend against a full-
+EEPROM clone-and-restore, no on-device counter can). All 17 PC tests
+pass (round trip, confidentiality, tamper rejection, torn-write
+atomicity, end-to-end resume-gives-identical-K).
+
+Caught a real correctness gap while designing this: WP2 treated `m` as
+an ordinary SAVE item, but `K = SHA3-512(m||H(pk))` is a PUBLIC function
+— a plaintext checkpointed `m` is exactly as sensitive as `K` itself.
+Fixed before it shipped (`m` is always encrypted in the checkpoint).
+
+**Three redesign cycles to fit the stack budget** — the real story,
+kept in full in WP3_FINDINGS.md: rev 1 measured ~460B worst-case call-
+chain depth (holding both EEPROM slots' full payloads at once to compare
+them) — more than double the chip's spare stack. Rev 2 (~330-410B) still
+too high. Rev 3: moved every 32B value to two BSS scratch regions (g_a,
+g_c — proven dead at every checkpoint boundary per WP2/WP3's own design)
+instead of stack locals — down to ~190B, comparable to the existing,
+already-hardware-proven crypto's own 233B peak. Same lesson WP1's
+profiling code already produced once (Problem NW-6 pattern), recurring
+a third time — but this time in code that ships, not a throwaway tool.
+
+**Hardware demo — CONFIRMED (same day).** Two-run sketch spanning an
+ACTUAL physical board reset (SRAM genuinely wiped between runs, not
+simulated): Run 1 computed a reference K and saved a checkpoint; after a
+real reset, Run 2 loaded it (`checkpoint load: FOUND, integrity
+verified`) and resumed — `K match (resume == reference): PASS`, exact
+byte-for-byte match. 298B free for locals on real hardware, comfortably
+above the design's own worst-case estimate. WP3 is fully done: designed,
+implemented, PC-verified, hardware-confirmed across a genuine power
+interruption.
+
+Next: WP4 — adaptive checkpointing (decide WHEN to checkpoint), using
+WP1's phase-cost data and WP3's own real checkpoint-cost numbers.
+
+**WP4 (adaptive checkpointing) — DONE, same day.** First measured
+`ckpt_save`/`ckpt_load`'s real TIME cost on hardware (WP3 only measured
+stack cost): ~250ms first-ever save, ~338.5ms steady-state save
+(counter-intuitively MORE expensive — verifying an existing checkpoint
+before overwriting costs real keccak calls), ~133ms load. While
+recomputing WP1's cumulative costs for this analysis, caught and fixed a
+transcription error in WP1's original ENC total (was reported 1.84s,
+actually 1.72s — WP1_FINDINGS.md, the WP1 report, and this log all
+corrected; corrected report re-sent to the user).
+
+A greedy/myopic decision rule (checkpoint if the work it protects exceeds
+its own cost) applied to WP1's real per-phase data selects exactly the
+two row-completion boundaries WP2 already flagged as structurally
+meaningful (confirms WP2's intuition with a number, not an assumption).
+A worked Wasted Computation Ratio table (proposal's own metric) across 3
+strategies and 6 interruption points shows the two-checkpoint policy
+cutting wasted work from ~44.9% to ~10.9% for a late interruption — real
+support for Hypothesis A from actual measured numbers, not simulation.
+Honest scope stated: energy- and reboot-probability-adaptive extensions
+are designed for but not implementable on this hardware (no current
+sensor, no field failure-rate data). Full writeup:
+02-PQC-Restore/WP4-adaptive-checkpointing/WP4_ANALYSIS.md.
+
+Next: WP5 — fault and power-interruption evaluation. WP4 predicts which
+boundaries matter and what the WCR should be; WP5 physically interrupts
+the device at those points and confirms it.
+
+**WP4 extension (paper design, same day)** — user asked for the
+energy-adaptive and reboot-probability-adaptive refinements to be
+designed on paper despite the hardware/data gap. Energy: a real,
+zero-added-parts path via the ATmega328P's internal bandgap-vs-Vcc
+voltage sensing feeding a physically grounded E=0.5·C·(V²−Vmin²)
+remaining-energy model; every current/energy number explicitly labeled
+a datasheet estimate. Risk: derived a break-even failure-rate formula
+(λ_breakeven = C/(T1·T2)) from first principles and applied it to WP4's
+own REAL measured checkpoint costs — finding that for ML-KEM-512's
+~1.7s encapsulation, EITHER checkpoint only pays off in true expected
+value if failures happen faster than ~once/second (unrealistic for real
+deployments); WP4's original rule is worst-case-safe, not expected-cost-
+optimal, for an operation this short. Applying the same formula to
+SLH-DSA-128s's real ~12.8h signing time (this project's own history)
+gives a break-even MTBF of ~49.5 YEARS — checkpointing is worth it there
+at essentially any realistic rate, numerically explaining why the
+proposal treats long signing operations as the flagship case. Also
+proposed a real, implementable (not just theoretical) self-learned
+on-device failure-rate estimator (two small EEPROM counters). Full
+writeup: WP4-adaptive-checkpointing/WP4_ENERGY_AND_RISK_EXTENSION.md.
+
+**The estimator was then actually implemented** (src/risk.c+risk.h,
+standalone, pure integer arithmetic, no float) and **HARDWARE-CONFIRMED
+same day**: 11/11 PC tests pass, and the real UNO R3 run
+(ARDUINO_SKETCH/WP4_RISK_DEMO/) reproduces the paper finding exactly —
+row1/row2 report "worth it: NO" at both a ~15% and a 100% (worst-case)
+simulated interruption rate, while a tiny long-operation-style constant
+reports "worth it: YES" almost immediately. Negligible cost (max 10B
+stack, 0 BSS, 330B flash).
+
+---
+
+## Session: 2026-08-30 — New-Work Track Closed Out: NW-4 Fixed (Zero RAM)
+
+User asked to finish everything on ML-KEM-512, one item at a time,
+starting with NW-4 (the in-place CBD self-aliasing bug, previously
+documented-but-not-fixed). Found a genuine zero-extra-RAM fix (place the
+squeezed-random-byte window far enough from byte 0 that the write cursor
+can't overtake the read cursor for any of the 64 iterations — see the
+derivation in src/k512_kem.c's comments above GB_CBD3_BUF/GB_CBD2_BUF), but
+getting there took two real mistakes, both caught and fixed before landing:
+
+  1. First placement attempt had "early-needed" and "late-needed" data
+     backwards (put the late-needed chunk at LOW addresses, which is
+     exactly where early writes land first) — caught immediately via a
+     clean-reference comparison (56/256 mismatches).
+  2. A more serious one: keccak_squeeze_raw always writes a FULL 136-byte
+     block regardless of how many bytes are needed. GB_CBD2_BUF=384 was
+     safe for the 128 NEEDED bytes but squeezing DIRECTLY there wrote
+     [384,520) — 8 bytes past the end of the 512B g_b buffer, silently
+     corrupting g_c[0..3] (the next global in memory). This produced
+     exactly 4/256 wrong coefficients in full-pipeline tests and was
+     invisible in isolated cbd2_inplace()-only tests. Found by tracing
+     g_c[0] with print statements around a gen_ep_poly() call it should
+     have had zero effect on (pc_test/debug42.c) and watching it jump from
+     -783 to 3220. Fixed the same way as cbd3's analogous block-2 case:
+     squeeze into guaranteed-safe temp space, then memcpy only the needed
+     bytes into the final safe offset before any output write happens.
+
+A costly detour while chasing #2: several PC comparison tests used
+`#define gen_sp_poly gen_sp_poly_ORIG` before #include-ing the source file
+to install a "clean" replacement — this renames call sites INSIDE the
+included file too (it's textual), so the tests were silently still
+exercising the real, still-buggy code and one of them (a "fully
+non-aliased golden CBD") appeared to fail too, which briefly suggested the
+bug was somewhere else entirely. Caught by switching to a genuinely
+separate, standalone reverted copy of the file for comparison instead
+(pc_test/k512_kem_OLDCBD.c) — full story and the list of which debug*.c
+files are trustworthy vs. misleading-on-purpose is in
+new-work/01-timing-leak-and-key-storage/README.txt and problem_faced.txt's
+Problem NW-4 entry.
+
+**Verification, PC-side:** cbd3/cbd2 match an independent clean reference
+exactly (0/256 each); g_c no longer touched by gen_ep_poly; full
+stream_enc/stream_dec round trip 256/256 bits; full KEM (valid+tampered)
+correct; 8 different messages all pass reliably; NW-1's timing-oracle proof
+re-run on top of this fix and unaffected (25ms/2ms gap unchanged); compiles
+clean for atmega328p with no warnings.
+
+**HARDWARE-CONFIRMED same day:** re-flashed K512_CPA_DIAG.ino on the real
+UNO R3 — `m match: PASS`, `bit agreement: 256/256`. NW-4 is fixed AND
+hardware-confirmed. That closes out ML-KEM-512's new-work audit entirely:
+NW-1 through NW-4 fixed and hardware-confirmed; NW-5 (insecure key storage)
+is a documented hardware ceiling with no code fix possible; NW-6 was a
+debugging-process lesson, already resolved.
+
+---
+
+## Session: 2026-08-29 — New-Work Track: Timing Leaks, Key Storage, and a Correctness Audit
+
+### Why this session exists
+User instruction: go back to ML-KEM-512 (the smallest/first algorithm) and
+find problems that are REAL and VALUABLE, not just another memory-fit
+puzzle — something that pushes the project to the edge. Specifically asked
+to pursue: (1) timing leaks, (2) insecure key storage (sk in plaintext),
+(3) "the loop is slow too," (4) the general concern that "the implementation
+... loses its value." All new code for this lives in
+"new-work(8-29-2026 onward)/01-timing-leak-and-key-storage/" — a NEW folder,
+per instruction, separate from "claude work/". Full detail in
+problem_faced.txt, Problems NW-1 through NW-5; this is the short version.
+
+### What was actually found (short version)
+Built the PC round-trip harness that Method 5 (Phase 1's "DONE" ML-KEM-512
+KEM) never got, and it immediately failed — not the timing leak being
+hunted, but the crypto not round-tripping AT ALL (~47% bit agreement,
+statistically random). Chasing that down by isolating every stage against
+independent references (Python hashlib for gen_matrix, a Python emulation
+of the exact C integer semantics for the modular-arithmetic primitives,
+zero-noise ciphertexts to strip away everything but the core pipeline) found
+THREE separate, previously-undetected real bugs, plus confirmed the timing
+leak that was the original target:
+
+1. NW-1 (the thing that was being looked for): k512_kem_dec()'s FO
+   implicit-rejection step branches on secret data (accept vs. tamper) and
+   the reject path does an extra SHA3-256 call the accept path skips —
+   textbook CCA timing oracle. On THIS chip (slow Keccak, ~12-25ms/call by
+   the project's own SLH-DSA-derived calibration) the gap should be visible
+   with a stopwatch, no oscilloscope needed — a device-specific twist on a
+   normally very subtle bug. Fixed with a branchless constant-time select;
+   PC-proven via keccak_f1600 call counts (28 vs 29 calls before the fix on
+   accept vs. reject; 29 vs 29 after).
+
+2. NW-2: poly_tomsg's cast-of-a-negative-int16-to-uint16 bug — already
+   logged and fixed for ML-KEM-768/1024 back on 2026-07-14 (Problem
+   Phase2-E) — was explicitly left in place for 512 because "test keys
+   happened to yield non-negative coeffs," flagged as a latent risk, and
+   never revisited. It IS live: this session's fresh test inputs hit it,
+   corrupting ~half the decrypted message bits. Same fix applied here.
+
+3. NW-3 (the big one): barr_red()'s rounding-bias literal `(1 << 25)` is an
+   `int` — 32 bits on the PC where every "PC harness before hardware" test
+   in this project's history has run, but 16 bits on AVR, where a shift by
+   25 is undefined behaviour. Disassembled the actual compiled AVR object:
+   avr-gcc silently folds `(1<<25)` to ZERO. Confirmed (via a patched
+   barr_red comparison) this is not a minor rounding wobble but a wildly
+   different, badly-under-reduced function for negative inputs. This is a
+   genuine blind spot in the project's own core safety practice: the PC
+   test rig and the AVR target quietly disagree on `int` width, so a bug
+   that only exists on the target is invisible on the very tool built to
+   catch it before flashing. Fixed by casting the literal to int32_t before
+   shifting (verified via disassembly: AVR now loads the correct 33554432).
+   NOT yet confirmed on real hardware — open question noted in
+   problem_faced.txt about what Method 5's original "ALL PASS" result was
+   actually exercising.
+
+4. NW-4: the in-place CBD sampling trick (writes the noise polynomial back
+   into the same buffer the SHAKE squeeze output was read from, to save
+   512B of RAM) corrupts ~25% of its own output because the write cursor
+   outruns the read cursor. Proven directly. Does NOT explain NW-2/NW-3
+   (checked by patching it alone — round trip still failed) because CBD's
+   output is bounds-clamped to [-3,3] regardless of what bytes it reads, so
+   it degrades the noise DISTRIBUTION (security margin), not correctness.
+   Documented, not fixed — a real fix costs 128-192B of scratch RAM this
+   session did not want to spend without more headroom analysis; a
+   zero-RAM streaming-CBD redesign is sketched as the real fix for later.
+
+5. NW-5: no code finding, a documented limit — sk lives in plain PROGMEM
+   on every algorithm in this project. Stock UNO lock bits ship unprogrammed
+   (standard AVR fact, flagged as unverified-in-THIS-session, check with
+   avrdude before relying on it); even set, lock bits are known bypassable
+   via glitching. No software fix exists on this exact chip — the honest
+   ceiling is "UNO can prove the math, not secure the key," worth a column
+   in the final comparison table.
+
+### PC test artifacts (all under new-work/.../pc_test/)
+timing_harness.c (the NW-1 proof, keeper), debug1..15.c (throwaway
+bisection scripts used to isolate NW-2/NW-3/NW-4 — debug8.c and debug14.c
+are the two worth re-running: full-pipeline round trip, and kem_dec_ct
+correctness+tamper-rejection). hostshim/avr/{pgmspace,eeprom}.h let this
+code build with plain gcc (msys2) so every finding above was proven on PC
+BEFORE touching hardware, per the project's own established discipline.
+
+### Arduino sketch built, awaiting hardware run
+new-work/.../ARDUINO_SKETCH/K512_TIMING_LEAK/K512_TIMING_LEAK.ino — includes
+NW-1's fix (k512_kem_dec_ct) and NW-2+NW-3's fixes (both required just to
+get a correct baseline to measure the timing gap against). Runs branchy
+dec on a valid then tampered ct (prints ms for each), then the constant-time
+version on valid then tampered (same). Bare-crypto AVR build (avr-gcc
+7.3.0, atmega328p) verified: text 11056B (34%), bss 1632B (80%), matching
+Method 5's known-safe globals footprint; the full .ino was not compiled
+here (needs the Arduino core, not present in this shell) but uses only
+standard Serial/millis/F() APIs identical in style to Method 5's own
+working .ino. See NOTE_FOR_USER.txt in the same folder for what to upload
+and what the output should look like.
+
+### Status — UPDATED 2026-08-30, all three code fixes now CONFIRMED ON HARDWARE
+Getting here took five diagnostic sketches (K512_ARITH_DIAG, K512_CPA_DIAG,
+K512_KEM_DIAG x2, K512_TIMING_LEAK x2) because the first hardware attempt
+at K512_TIMING_LEAK reported FAIL — which turned out to be a stack overflow
+in the DIAGNOSTIC's own wrapper function, not a crypto bug (Problem NW-6).
+Isolating that took bisecting arithmetic (bit-exact vs PC) -> full CPA round
+trip (256/256 bits) -> manual KEM internals (all matched) -> finally
+finding the diagnostic sketch itself was the tight-stack casualty. Final
+confirmed hardware result:
+  branchy dec:     VALID 1025ms / TAMPERED 1050ms -> 25ms timing oracle
+  const-time dec:  VALID 1047ms / TAMPERED 1049ms -> 2ms (leak closed)
+NW-1 (timing oracle): fixed, PC-proven, HARDWARE-PROVEN (25ms -> 2ms).
+NW-2 (poly_tomsg) and NW-3 (barr_red shift): fixed, PC-proven, and now
+HARDWARE-CONFIRMED CORRECT via K512_ARITH_DIAG (bit-exact primitives) and
+K512_CPA_DIAG (256/256-bit round trip) — the open question from the
+previous entry ("was Phase 1's ALL PASS exercising correct arithmetic?")
+is answered for THIS build: with both fixes applied, the arithmetic is
+provably correct on this exact chip. NW-4 documented, still open (not a
+correctness bug, weakens noise distribution only). NW-5 documented, a
+hardware ceiling, not a bug — no change. Original Phase 1 files (claude
+work/method5_kyber512_kem/) were NOT modified — the NW-2/NW-3 fixes belong
+there too but are flagged, not applied, since instruction was to keep new
+work in the new folder.
+
+---
+
+## Session: 2026-06-19
+
+### Goal Clarified (IMPORTANT CORRECTION)
+
+The original approach was:
+- PC generates PQC keys → sends to Arduino → Arduino verifies hash
+That is NOT the goal.
+
+The REAL goal:
+- Arduino does EVERYTHING by itself
+- No PC involvement in the crypto
+- Arduino generates keys, signs, verifies — all on its own chip
+- Fully self-contained PQC on a tiny embedded device
+
+---
+
+## Method 1: Compile Kyber-512 Reference Code for Arduino
+
+### What we did
+Created a complete, self-contained Arduino sketch folder:
+
+  claude work/method1_kyber512_test/
+
+Files created:
+  fips202.h / fips202.c        — standalone Keccak/SHA3/SHAKE128/SHAKE256
+  randombytes.h / randombytes.c — Arduino ADC noise as entropy source
+  params.h                      — Kyber-512 parameters (K=2 forced)
+  reduce.h / reduce.c           — Montgomery and Barrett reduction
+  ntt.h / ntt.c                 — Number Theoretic Transform + zeta table
+  poly.h / poly.c               — Polynomial operations (512 bytes per poly)
+  cbd.h / cbd.c                 — Centered binomial distribution sampling
+  polyvec.h / polyvec.c         — Polynomial vector operations
+  verify.h / verify.c           — Constant-time comparison
+  symmetric.h                   — Maps hash/PRF macros to fips202 functions
+  symmetric-shake.c             — SHAKE128/256 PRF wrappers
+  indcpa.h / indcpa.c           — IND-CPA encryption (inner layer)
+  kem.h / kem.c                 — KEM API (keypair, enc, dec)
+  method1_kyber512_test.ino     — Main Arduino sketch with timing output
+
+Source: pqcrystals-kyber_kyber512_ref from liboqs (pure C reference, no assembly)
+
+### What the sketch does
+1. Prints key sizes and free RAM
+2. Runs crypto_kem_keypair() and times it
+3. Runs crypto_kem_enc() and times it
+4. Runs crypto_kem_dec() and times it
+5. Verifies shared secrets match
+6. Reports timing summary
+
+### Expected results before running
+
+Arduino UNO (2KB RAM, 32KB flash, 16MHz AVR):
+  Flash: ~18-25KB - might fit (30KB usable)
+  Globals: 3264 bytes > 2048 byte RAM limit → compiler warns "low memory"
+  Runtime: CRASH (stack overflow during keygen needs ~6KB)
+
+Arduino Mega (8KB RAM, 256KB flash, 16MHz AVR):
+  Flash: easily fits
+  Globals: 3264 bytes fit in 8192
+  Runtime: LIKELY CRASH (keygen stack needs ~6KB, only ~5KB available)
+
+Arduino Due (96KB RAM, 512KB flash, 84MHz ARM Cortex-M3):
+  Flash: easily fits
+  Globals: 3264 bytes easily fit in 96KB
+  Runtime: Should work! Keccak slower due to uint64 on 32-bit ARM
+
+### Problems found during this method (see problem_faced.txt)
+  Problem 1: Memory Wall — keygen needs ~6KB stack, Mega only has ~5KB free
+  Problem 2: No Hardware RNG — used ADC noise as substitute (insecure)
+  Problem 3: Keccak slow on AVR — 64-bit math emulated = 50-200ms/call
+  Problem 4: Flash size uncertainty on UNO
+
+---
+
+## Next Step
+User to compile and run method1_kyber512_test on their Arduino.
+Report back:
+  1. What the Arduino IDE says about flash and RAM usage
+  2. What appears on the Serial Monitor
+  3. Which Arduino board was used
+
+Based on results, we update problem_faced.txt and plan next approach.
+
+---
+
+## Methods Planned
+
+  Method 1: Compile reference Kyber-512 for Arduino ← DONE (FAILED — RAM)
+  Method 2: Micro-RLWE, custom mini Ring-LWE for 2KB RAM ← DONE (WORKING — proof of concept)
+  Method 3: Streaming Kyber-512 dec with PROGMEM sk + EEPROM ct ← DONE (PASS — 92ms)
+  Method 4: Streaming Kyber-512 enc + dec ← DONE (PASS — 911ms enc + 92ms dec)
+  Method 5: Full Kyber-512 KEM (CCA-secure) ← DONE (PASS — enc 934ms, tamper detected)
+
+---
+
+## Method 2: Micro-RLWE
+
+### What it is
+A custom-designed Ring-LWE KEM with parameters shrunken to fit in 2KB.
+Same math as Kyber, just scaled way down:
+  n=64 (Kyber uses 256), q=769 (Kyber uses 3329), eta=2
+
+### Memory budget
+  pk: 144 bytes   sk: 128 bytes   ct: 256 bytes   key: 8 bytes
+  Global storage in sketch: 544 bytes
+  Static BSS in micro_rlwe.c: 260 bytes (mul_tmp + rng_state)
+  Arduino framework: ~300 bytes
+  Stack peak (during enc): ~384 bytes
+  TOTAL estimated peak: ~1488 bytes  ← fits in 2048 with ~560 bytes headroom
+
+### Files written
+  claude work/method2_micro_rlwe/
+    micro_rlwe.h         — parameters, sizes, API declarations (with extern "C")
+    micro_rlwe.c         — full implementation: RNG, poly math, keygen, enc, dec
+    method2_micro_rlwe.ino — Arduino sketch: runs keygen/enc/dec, times it, checks match
+
+### How it works (the math, simply)
+  1. Key generation:
+     - Make a secret small polynomial sk (coefficients in {-2,-1,0,1,2})
+     - Make a random seed → expand to public polynomial a
+     - pk = a*sk + e   (hard to undo without knowing sk)
+  2. Encapsulate:
+     - Pick random 8-byte key
+     - Pick small r
+     - u = a*r + e1  (ciphertext part 1)
+     - v = pk*r + e2 + encode(key)  (ciphertext part 2)
+  3. Decapsulate:
+     - noise = v - sk*u ≈ encode(key)  (the error terms cancel out)
+     - Round each coefficient to recover the key bits
+
+### Key design decisions
+  - schoolbook O(n^2) multiply (not NTT): n=64 is fast enough at 4096 ops
+  - static mul_tmp[]: avoids putting 256 bytes on the stack during multiply
+  - reuse 'a' buffer for pk_b copy in enc(): saves 128 bytes of stack
+  - local LCG in expand_poly(): does not corrupt global RNG state
+  - one coefficient per key bit: 64 coefficients used for 8 bytes = 64 bits
+
+### Security (honest)
+  ~40 quantum bits. NOT production safe.
+  Proof of concept only. Same code at n=256 would give ~128-bit security.
+
+### Problems documented
+  Problem 6: Security vs size trade-off (must reduce n to fit)
+  Problem 7: Stack depth during enc() — three 128-byte polys at once
+
+---
+
+## Method 4: Streaming Kyber-512 Enc + Dec on UNO
+
+### The problem
+Standard indcpa_enc needs ~7,680B of stack:
+  polyvec sp, ep, at[K][K] — all in RAM simultaneously = impossible on UNO.
+
+### The solution: ONE OUTPUT POLYNOMIAL AT A TIME
+For each output polynomial (bp[0], bp[1], v):
+  1. Zero accumulator g_c
+  2. For j=0,1: generate A^T[i][j] into g_a, regenerate sp[j] into g_b, accumulate
+  3. invNTT, add noise ep[i], compress → EEPROM
+  sp[j] is regenerated from its PRF seed each time (deterministic, cheap).
+
+### KECCAK MEMORY TRICK (the key insight for enc)
+Standard SHAKE256 puts keccak state (200B) on the STACK. Fatal for 254B headroom.
+FIX: g_b (512B polynomial buffer) serves double duty:
+  - bytes 0..199: keccak_state (uint64_t[25]) when generating A or sp/ep
+  - bytes 200..391: XOF/PRF squeeze buffer (168B or 192B)
+  - bytes 0..511: full polynomial (after keccak work is done)
+This keeps RAM at 3 × 512B = 1536B — exactly the same as method3 dec!
+Also exposed raw keccak functions (keccak_absorb_raw, keccak_squeeze_raw) so
+callers can pass any buffer as state, avoiding any stack-local keccak state.
+
+### CBD in-place safety
+CBD3 reads from g_b+200, writes to g_b[0..255] simultaneously.
+Within each iteration, reads happen BEFORE writes → no self-overwrite. ✓
+Verified: first overlap occurs at iteration i=39 (bytes 317..319), read before write.
+
+### Files written (2026-06-24)
+  claude work/method4_kyber512_enc/
+    fips202.h         — same as method1 + keccak_absorb_raw/squeeze_raw exposed
+    fips202.c         — same as method1 + raw functions non-static
+    k512_enc.h        — public API: k512_stream_enc, k512_stream_dec, k512_ct_to_eeprom
+    k512_enc.c        — ALL crypto: enc + dec sharing 3 global poly buffers
+    k512_m4_testdata.h — pk_pgm[800] + sk_pgm[768] + m_in[32] in PROGMEM
+    method4_kyber512_enc.ino — test sketch: enc(pk,m) → EEPROM → dec(sk) → verify
+
+### Status
+  [x] Code written (2026-06-24)
+  [x] Upload #1 — FAIL (Problem 16: wrong rounding constants in compress)
+  [x] Problem 16 fixed: compress_u +512→+1664, compress_v +832→+1664
+  [x] Upload #2 — FAIL (Problem 17: gen_matrix_poly called with swapped i,j)
+  [x] Problem 17 fixed: gen_matrix_poly(j,i) → gen_matrix_poly(i,j)
+  [x] Upload #3 — CONFIRMED PASS (2026-06-25)
+
+### CONFIRMED RESULTS — Arduino UNO R3 (2026-06-25)
+
+  Flash: fits (Method 3 reference: 7,200B flash 22%)
+  RAM:   1536B BSS (3 poly buffers) + ~258B Arduino = ~1794B — 254B for stack
+  Enc time: 911 ms
+  Dec time:  92 ms
+  Total:    1003 ms
+  pk in PROGMEM:  0 RAM bytes
+  sk in PROGMEM:  0 RAM bytes
+  ct in EEPROM:   0 RAM bytes
+  Result: PASS — enc→dec round trip correct!
+
+  Serial Monitor output:
+    Message out: 899CEB193033C5F3ABEC600DD64023C8E0B54DF2ACB07D3D778A77EFBCE725DC
+    Result: PASS — enc→dec round trip correct!
+
+  This is REAL NIST Kyber-512 (n=256, q=3329, K=2) BOTH enc AND dec
+  running entirely on a 2KB Arduino UNO R3.
+  The Arduino generates the ciphertext itself — no PC involvement at crypto time.
+
+### What this proves
+
+  Full Kyber-512 indcpa enc + dec is possible on 2KB RAM using:
+  1. pk (800B) in PROGMEM (flash) — 0 RAM
+  2. sk (768B) in PROGMEM (flash) — 0 RAM
+  3. ct (768B) in EEPROM — 0 RAM during crypto
+  4. Process ONE output polynomial at a time (streaming)
+  5. Keccak state (200B) reuses the polynomial buffer (512B)
+  6. Never more than 3 polynomials in RAM simultaneously = 1536B
+
+---
+
+## Method 5: Full CCA-secure Kyber-512 KEM on UNO
+
+### The goal
+Add the Fujisaki-Okamoto (FO) transform on top of Method 4 indcpa enc+dec.
+FO makes Kyber CCA-secure: an attacker who sends tampered ciphertexts gets
+a completely different (useless) shared secret instead of a decryption oracle.
+
+### How FO works (simply)
+KEM enc:
+  1. m = random 32 bytes (the "message seed")
+  2. K || r = SHA3-512(m || H(pk))   — derive shared secret K and enc randomness r
+  3. ct = indcpa_enc(pk, m, r)        — encrypt m with derived r
+  4. Output: ct, K
+
+KEM dec:
+  1. m' = indcpa_dec(sk, ct)          — decrypt ciphertext
+  2. K' || r' = SHA3-512(m' || H(pk)) — re-derive
+  3. ct' = indcpa_enc(pk, m', r')     — re-encrypt (FO check)
+  4. If ct == ct': output K'           — authentic, same key
+  5. If ct != ct': output SHA3-256(z) — reject, unpredictable key
+
+The re-encryption (step 3) is the key: any tampering with ct produces a
+different m', which leads to different r', which produces a totally different
+ct', which fails the comparison, which outputs the rejection key.
+
+### Key memory trick for FO on UNO
+Re-encryption must not WRITE to EEPROM (ct is already there).
+Solution: enc_verify() — runs enc but compares each generated byte
+with the EEPROM byte (|= XOR diff) instead of writing. Returns 0 if all
+768 bytes match, non-zero if any differ. Constant-time. No extra RAM.
+
+### Stack optimization for Method 5
+In method4's enc, `seed[32]` was copied from PROGMEM to stack.
+In method5, gen_matrix_poly reads pub_seed directly from PROGMEM (no copy).
+This saves 32B stack — critical because kem_dec has m'(32)+K'(32)+r'(32)
+already on stack when enc_verify is called.
+Peak stack in kem_dec: ~233B < 254B available. ✓
+
+### G function (SHA3-512) without stack keccak state
+Standard sha3_512 puts uint64_t s[25] = 200B on stack → overflow.
+Fix: use g_b as keccak state (GB_KECCAK) and g_c as 64-byte input scratch.
+No stack allocation for the 200B keccak state. ✓
+
+### Files written (2026-06-25)
+  claude work/method5_kyber512_kem/
+    fips202.h / fips202.c    — same as method4
+    k512_kem.h               — KEM API (enc, dec, indcpa enc, indcpa dec)
+    k512_kem.c               — full implementation: indcpa + FO layer
+    k512_m5_testdata.h       — pk(800B) + sk(768B) + H(pk)(32B) + z(32B) + m_kem(32B)
+    method5_kyber512_kem.ino — test: kem_enc → kem_dec → tamper → kem_dec again
+
+### Test plan
+  1. kem_enc(pk, H_pk, m_kem) → K_enc, ct in EEPROM
+  2. kem_dec(sk, pk, H_pk, z) → K_dec
+  3. Verify K_enc == K_dec  (PASS: shared secrets agree)
+  4. Tamper EEPROM[0] ^= 0x01
+  5. kem_dec again → K_tampered
+  6. Verify K_tampered != K_dec  (PASS: CCA protection works)
+
+### CONFIRMED RESULTS — Arduino UNO R3 (2026-06-25)
+
+  KEM enc:          934 ms
+  KEM dec (valid):  ~92 ms  (dec only, no enc_verify for valid ct path — actually measured ~133ms based on total)
+  KEM dec (tamper): 1047 ms (dec 92ms + enc_verify 911ms + G hash)
+  ALL TESTS PASS
+
+  Test 1: K_enc == K_dec  → PASS (shared secrets agree)
+  Test 2: FO check valid ct → PASS (ct valid detected)
+  Test 3: Tamper EEPROM[0] bit → flipped
+  Test 4: FO check tampered ct → PASS (tampering detected)
+  Test 5: K_tampered ≠ K_dec → PASS (different key on attack)
+  Final:  ALL PASS — CCA-secure KEM on 2KB UNO!
+
+  K_bad (rejection key = SHA3-256(z)):
+    B8429B7E5F0D1096D33696EDD7FF042FA96EAE4D6769770F1B7768B54D667D0D
+
+### Status (2026-06-25)
+  [x] Code written
+  [x] Upload and test — CONFIRMED PASS (2026-06-25)
+
+### Stack fix that made it work
+  Original sketch had 74B freeRam (not enough for ~173B peak stack in kem_dec).
+  Three changes brought freeRam to ~167B and peak stack to ~164B:
+  1. Sketch: 4 global key buffers → 2 (g_Ka, g_Kb): saved 64B BSS
+  2. Sketch: all string literals → F() macro: saved ~61B BSS
+  3. k512_kem.c: gen_matrix_poly extseed[34] → (uint8_t*)g_a: saves 34B stack
+  4. k512_kem.c: gen_sp/ep extkey[33] → GB_SQZBUF: saves 33B stack
+  5. k512_kem.c: K_prime local → g_kem_tmp (BSS): saves 32B peak stack during enc_verify
+  See Problem 18 in problem_faced.txt.
+
+### Known limitations (same as Method 3 + enc)
+  1. CPA-secure only — no FO transform re-encryption check (Problem 10)
+  2. Keygen done offline on PC (Problem 9) — stack too large for UNO
+  3. Coins (randomness) must come from a hardware RNG in production (Problem 2)
+  4. EEPROM write takes ~2.5s on first run (Problem 11)
+  5. NTT slower due to PROGMEM zeta access (Problem 12, ~0.5ms overhead)
+  6. Enc is ~10x slower than dec (911ms vs 92ms): enc generates A^T + sp + ep + epp
+     from scratch, dec only does one dot product and decompress
+
+---
+
+## Status
+
+- [x] Goal understood and corrected
+- [x] Method 1 sketch written (all source files created)
+- [x] Method 1 compiled by user (Arduino UNO R3, COM3)
+- [x] Method 1 compile results received and documented
+- [x] Problems documented from Method 1
+
+- [x] Method 2 designed (parameters chosen, memory budget verified)
+- [x] micro_rlwe.h written (header, parameters, API)
+- [x] micro_rlwe.c written (full implementation)
+- [x] method2_micro_rlwe.ino written (Arduino sketch)
+- [x] Method 2 compiled — 5288 bytes flash (16%), 1488 bytes RAM (72%)
+- [x] Method 2 first run — CRASHED during enc() (stack overflow, Problem 8)
+- [x] enc() fixed — "ct_v trick" reduces peak stack from 384B to 256B
+- [x] Method 2 CONFIRMED WORKING on Arduino UNO R3
+
+### Results — Method 1 (UNO R3)
+  Flash:  14,282 bytes (44%) — fits
+  RAM:     4,000 bytes (195%) — FAILS (1,952 bytes over limit)
+  Result:  Would not compile. pk+sk alone exceed total RAM.
+
+### Results — Method 2 (UNO R3) ← CONFIRMED WORKING
+  Flash:   5,288 bytes (16%) — fits easily
+  RAM:     1,488 bytes (72%) — fits, 560 bytes left for stack
+  Free RAM at runtime: 997 bytes after all three operations complete
+
+  Timing on 16MHz AVR:
+    Keygen:  30 ms
+    Enc:     57 ms
+    Dec:     18 ms
+    Total:  105 ms
+
+  Key match: YES — both sides agree on the shared secret.
+
+  This is a complete Ring-LWE key exchange running entirely on the
+  Arduino UNO with no PC involvement at crypto time. The Arduino
+  generates keys, encapsulates, and decapsulates — all by itself.
+
+### What this proves
+  The bottleneck for PQC on tiny devices is DATA SIZE, not algorithm size.
+  Kyber-512 code is only 14KB (fits). Its keys are the problem.
+  Custom-parameter Ring-LWE (n=64, q=769) shrinks keys to:
+    pk=144B, sk=128B, ct=256B — all fit in 2KB with room to spare.
+  Security is reduced (~40 quantum bits) but the concept is proven.
+
+---
+
+## Method 3: Streaming Kyber-512 Decryption on UNO
+
+### The goal
+Run the REAL Kyber-512 (n=256, q=3329, K=2, NIST standard) indcpa_dec
+on Arduino UNO R3 with 2KB RAM.
+
+### The core problem
+Standard indcpa_dec needs 3072B of polynomial storage simultaneously:
+  polyvec b    = 1024B  (from ciphertext)
+  polyvec skpv = 1024B  (secret key)
+  poly v       =  512B
+  poly mp      =  512B
+  TOTAL = 3072B > 2048B total RAM
+
+### The solution: ONE POLYNOMIAL AT A TIME
+Key insight: NTT-domain multiplication is POINTWISE (group of 2 coefficients).
+Each basemul pair is independent of all other pairs.
+So we can:
+  1. Process one b[i] polynomial at a time (512B)
+  2. Load one sk[i] at a time from PROGMEM (512B)
+  3. Accumulate into g_mp directly — NO 512B temp poly needed
+
+Instead of: temp = sk[i]*b[i]; mp += temp   (needs 512B for temp)
+We do:      for each pair: mp[pair] += sk[i][pair] * b[i][pair]  (4B temp)
+
+### RAM budget that makes this work
+  g_mp:   512B  (accumulator, in BSS)
+  g_pb:   512B  (one b[i] at a time, in BSS)
+  g_psk:  512B  (one sk[i] at a time, in BSS)
+  Total polynomial RAM: 1536B
+
+  zetas[128]: 256B — moved to PROGMEM (SAVES 256B of RAM!)
+  sk (768B): in PROGMEM → 0B RAM
+  ct (768B): in EEPROM → 0B RAM during dec
+
+  Arduino framework: ~250B
+  Stack during dec: ~20B
+  TOTAL: 1536 + 250 + 20 = 1806B < 2048B ✓
+
+### Files written
+  claude work/method3_kyber512_stream/
+    k512_core.h         — types (k512_poly), constants, function declarations
+    k512_core.c         — ALL crypto: reduce, NTT, poly ops, streaming dec
+    k512_testdata.h     — PROGMEM arrays for test keypair/ct (placeholder zeros)
+    method3_kyber512_stream.ino — Main sketch: loads ct to EEPROM, runs dec, verifies
+
+  claude work/tools/
+    keygen_tool.c       — Run on PC to generate real test data for k512_testdata.h
+
+### What's in k512_core.c
+  1. mont_red()         — Montgomery reduction (identical to reduce.c)
+  2. barr_red()         — Barrett reduction (identical to reduce.c)
+  3. ntt_fwd()          — Forward NTT (same as ntt.c, but zetas read via pgm_read_word)
+  4. ntt_inv()          — Inverse NTT (same as ntt.c, but zetas read via pgm_read_word)
+  5. poly_from_pgm()    — Read packed poly from PROGMEM (same math as poly_frombytes)
+  6. decomp_u_eeprom()  — Decompress b[i] from EEPROM (same math as polyvec_decompress)
+  7. decomp_v_eeprom()  — Decompress v from EEPROM (same math as poly_decompress)
+  8. poly_to_msg()      — Decode poly to 32-byte message (same as poly_tomsg)
+  9. basemul_acc()      — THE KEY FUNCTION: accumulate without temp poly
+  10. k512_ct_to_eeprom() — Write ct to EEPROM
+  11. k512_stream_dec() — The main streaming decryption function
+
+### How to use (workflow)
+  Step 1: Compile keygen_tool.c on PC (needs MinGW or any C99 compiler)
+  Step 2: Run keygen_tool.exe → prints C array initializers
+  Step 3: Copy output into k512_testdata.h (replace placeholder zeros)
+  Step 4: Compile and upload method3 sketch to UNO
+  Step 5: Check Serial Monitor for PASS/FAIL
+
+### CONFIRMED RESULTS — Arduino UNO R3 (2026-06-24)
+
+  Flash:  7,200 bytes (22% of 32,256) — huge room to spare
+  RAM:    1,794 bytes (87% of 2,048) — tight but stable, 254B left for stack
+  Dec time: 92 ms
+  Result: PASS — decrypted msg matches expected exactly
+
+  Serial Monitor output:
+    Decrypted msg:  51D8609FCB3B058BBD8CE0D1A7D71DFCBC1A131A9DFA241468B5E53CF1587F25
+    Expected msg:   51D8609FCB3B058BBD8CE0D1A7D71DFCBC1A131A9DFA241468B5E53CF1587F25
+    Result: PASS — Kyber-512 decryption correct!
+    Dec time: 92 ms
+
+  This is REAL NIST Kyber-512 (n=256, q=3329, K=2) running entirely on
+  a 2KB Arduino UNO. The standard algorithm — not a cut-down version.
+
+### What this proves
+  The RAM problem is SOLVABLE through clever data placement:
+    - sk (768B) in PROGMEM (flash) = 0B RAM
+    - ct (768B) in EEPROM          = 0B RAM during dec
+    - Only 3 polynomials in RAM at a time (1536B)
+    - Process one poly at a time instead of all at once
+
+  The bottleneck was HOW we held data, not the algorithm itself.
+
+### Known limitations
+  1. CPA-secure only (not CCA) — no re-encryption check (Problem 10)
+  2. Keygen done offline on PC (Problem 9) — UNO can't run keygen
+  3. EEPROM write takes ~2.5s on first run (Problem 11)
+  4. NTT ~4x slower due to PROGMEM zeta access (Problem 12) — ~0.5ms overhead
+
+### Status (updated 2026-06-24)
+  [x] Code written
+  [x] keygen_tool.c compiled on PC (FIXED: needed method1 standalone fips202.c,
+      and MSYS2 gcc needs its own bin dirs in PATH — used Python subprocess to compile)
+  [x] Real Kyber-512 test data generated and written into k512_testdata.h
+      sk_pgm[768], ct_pgm[768], m_expected[32] — real values, not placeholder zeros
+  [x] compile_keygen.py helper script written so future recompiles are easy
+  [x] Upload method3_kyber512_stream sketch to Arduino UNO
+  [x] CONFIRMED PASS on Arduino UNO R3 — 2026-06-24
+
+### Compile fix details (keygen_tool)
+  The keygen_tool.c compile command in the file header was WRONG.
+  The liboqs pqclean_shims/fips202.c and fips202.h wrap OQS_SHA3_* functions
+  (they need the full liboqs library linked). They are NOT standalone.
+  FIX: use method1_kyber512_test/fips202.c instead — that IS standalone Keccak.
+  Also: MSYS2 gcc fails silently when called without MSYS2 bin in PATH.
+  FIX: set PATH = C:\msys64\ucrt64\bin;C:\msys64\usr\bin;<rest> before calling gcc.
+
+---
+
+## Phase 2: All NIST PQC Standards on Arduino UNO R3 (2026-07-01)
+
+### Goal
+Run all NIST-standardized PQC algorithms on Arduino UNO R3.
+Same rules as Phase 1 (Kyber-512):
+  - pk / sk in PROGMEM (flash, 0 RAM cost)
+  - ct / sig in EEPROM (1024B max) OR streamed (never fully in RAM)
+  - Streaming: process one chunk at a time
+  - Full operation on UNO: for KEMs = enc+dec, for Sigs = sign+verify
+  - Document every obstacle in problem_faced.txt
+
+### NIST PQC Standards (as of 2024-2025)
+
+  FIPS 203  ML-KEM   (Kyber)     3 variants: 512, 768, 1024
+  FIPS 204  ML-DSA   (Dilithium) 3 variants: 44, 65, 87
+  FIPS 205  SLH-DSA  (SPHINCS+)  many params; we test 128s and 128f (SHA2)
+  FIPS 206  FN-DSA   (Falcon)    2 variants: 512, 1024
+
+Total: 10 algorithms including ML-KEM-512 (done).
+
+### Algorithm Table — Sizes and UNO Feasibility
+
+  Algorithm       | pk (B)  | sk (B)  | ct/sig (B) | EEPROM? | Challenge
+  ----------------+---------+---------+------------+---------+----------------------------
+  ML-KEM-512 DONE |   800   |  1632   |   768 ct   |   YES   | baseline, done
+  ML-KEM-768 DONE |  1184   |  2400   |  1088 ct   | 64B over| PASS on UNO; 64B ct in BSS overflow
+  ML-KEM-1024 DONE|  1568   |  3168   |  1568 ct   |   NO    | PASS on UNO; ct streamed over serial
+  ML-DSA-44       |  1312   |  2560   |  2420 sig  |   NO    | 1396B over EEPROM
+  ML-DSA-65       |  1952   |  4032   |  3309 sig  |   NO    | 3x EEPROM size
+  ML-DSA-87       |  2592   |  4896   |  4627 sig  |   NO    | 4.5x EEPROM size
+  FN-DSA-512      |   897   |  1281   |  ~666 sig  |   YES   | float-heavy Gaussian signing
+  FN-DSA-1024     |  1793   |  2305   | ~1280 sig  | ~256B ov| sig near EEPROM limit
+  SLH-DSA-128s    |    32   |    64   |  7856 sig  |   NO    | 7.7x EEPROM size
+  SLH-DSA-128f    |    32   |    64   | 17088 sig  |   NO    | 16.7x EEPROM size
+
+### The Streaming Signature Strategy (for sig > 1024B)
+
+  For ML-DSA and SLH-DSA, full sig does not fit in EEPROM (1024B).
+  Approach for "full sign+verify on UNO":
+
+  SIGN:   sk in PROGMEM → Arduino generates sig bytes → output to Serial byte-by-byte
+          AND simultaneously hash them into a 32-byte digest → digest stored in EEPROM
+  VERIFY: pk in PROGMEM, sig replayed byte-by-byte → run incremental verify
+          OR: bake sig in PROGMEM (pre-computed on PC) → UNO runs full verify
+
+  This is "streaming sign+verify" — Arduino does both, sig never fully in RAM at once.
+  Whether each algorithm supports incremental/streaming verification is a key question.
+  If not possible: document it as a hard limit.
+
+### Implementation Order (one at a time, test before next)
+
+  1. ML-KEM-768   — same code as ML-KEM-512, K=3, new EEPROM overflow problem
+  2. ML-KEM-1024  — K=4, harder EEPROM problem, may need a different trick
+  3. FN-DSA-512   — Falcon-512: NTRU lattice sig, ct fits EEPROM, float challenge
+  4. FN-DSA-1024  — bigger Falcon
+  5. ML-DSA-44    — Dilithium2: streaming sign+verify, polynomial math differs
+  6. ML-DSA-65    — Dilithium3
+  7. ML-DSA-87    — Dilithium5
+  8. SLH-DSA-128s — SPHINCS+ slow: pure hash chains, no polynomial math
+  9. SLH-DSA-128f — SPHINCS+ fast: more OTS signatures, bigger sig
+
+### What we compare at the end
+
+  - Enc/Sign time (ms)
+  - Dec/Verify time (ms)
+  - Full round trip time (ms)
+  - RAM used (B) at peak
+  - Flash used (B)
+  - pk size / sk size / ct or sig size (B)
+  - EEPROM needed (B)
+  - Quantum security level (bits)
+  - UNO fully feasible? (YES / PARTIAL / NO)
+  - Math family (lattice / hash / NTRU / code)
+  - Problems faced count
+
+### Folder Structure (2026-07-01)
+
+Each algorithm has its own folder under "claude work/":
+
+  claude work/
+    method1_kyber512_test/    — Phase 1: Kyber-512 reference code (FAILED — RAM)
+    method2_micro_rlwe/       — Phase 1: Micro-RLWE proof of concept (PASS)
+    method3_kyber512_stream/  — Phase 1: Real Kyber-512 dec only (PASS)
+    method4_kyber512_enc/     — Phase 1: Real Kyber-512 enc+dec (PASS)
+    method5_kyber512_kem/     — Phase 1: Full CCA KEM (PASS — final Kyber result)
+    ML-KEM-768/               — Phase 2: ML-KEM-768 (K=3) ← NEXT
+    ML-KEM-1024/              — Phase 2: ML-KEM-1024 (K=4)
+    FN-DSA-512/               — Phase 2: Falcon-512
+    FN-DSA-1024/              — Phase 2: Falcon-1024
+    ML-DSA-44/                — Phase 2: Dilithium2
+    ML-DSA-65/                — Phase 2: Dilithium3
+    ML-DSA-87/                — Phase 2: Dilithium5
+    SLH-DSA-SHA2-128s/        — Phase 2: SPHINCS+ slow/small
+    SLH-DSA-SHA2-128f/        — Phase 2: SPHINCS+ fast/large
+    tools/                    — shared PC-side tools (keygen, compile scripts)
+
+Each algorithm folder will contain:
+  - README.txt          — what the algorithm is, sizes, approach, results
+  - *.h / *.c           — the Arduino-compatible implementation
+  - *.ino               — the Arduino sketch
+  - keygen_tool.c       — PC-side key generation tool (if needed)
+  - compile_*.py        — helper compile script
+
+---
+
+## ML-KEM-768 (FIPS 203, K=3) — Implementation (2026-07-01)
+
+### Algorithm Summary
+  Standard:    FIPS 203 (ML-KEM, formerly Kyber)
+  Variant:     ML-KEM-768, K=3, 192-bit quantum security
+  pk:          1184B (K*384 + 32)
+  sk (indcpa): 1152B (K*384)
+  ct:          1088B (K*320 + 128)
+
+### Memory Layout on UNO
+  PROGMEM (flash, 0 RAM cost):
+    pk_pgm[1184]   — public key (NTT polyvec + seed)
+    sk_pgm[1152]   — indcpa secret key (NTT polyvec)
+    H_pk_pgm[32]   — SHA3-256 of pk (for FO transform)
+    z_pgm[32]      — rejection seed (for FO transform)
+
+  EEPROM (1024B total):
+    [0..959]       — u polyvec compressed (K*320 = 960B)
+    [960..1023]    — v poly compressed first 64B
+
+  BSS globals:
+    g_a[256] (512B)  — poly buffer A
+    g_b[256] (512B)  — poly buffer B (also holds Keccak state at s[0..24])
+    g_c[256] (512B)  — poly buffer C
+    g_ct_ovf[64]     — v poly compressed last 64B (overflow from EEPROM)
+    g_kem_tmp[32]    — K' during FO re-encrypt check
+
+  Stack peak: ~76B (keccak bc/t moved into g_b spare area)
+  Total RAM:  ~1676B (well within 2048B)
+
+### Key Differences from ML-KEM-512
+
+  1. K=3, not K=2. All loops run 3 times, not 2.
+  2. ETA1=2 (CBD2), not ETA1=3 (CBD3).
+     gen_sp_poly squeezes 1 SHAKE256 block (128B), not 2 (256B).
+     CBD3 would use 192B/poly. CBD2 uses 128B/poly. This is CRITICAL.
+  3. ct is 1088B, EEPROM is 1024B. Last 64B of v go into g_ct_ovf.
+     See Problem Phase2-A in problem_faced.txt.
+  4. Stack pressure solved by keccak buffer trick (Problem Phase2-B).
+     bc[5], chi temps, t moved from stack into g_b spare slots s[25..30].
+
+### Keccak Buffer Trick (new in ML-KEM-768)
+  g_b is 512B. keccak state is only s[0..24] = 200B.
+  s[25..30] (48B) are spare — unused by keccak algorithm.
+  keccak_f1600 uses them for bc[5] and tp, saving 88B of peak stack.
+  fips202.c only exposes keccak_absorb_raw / keccak_squeeze_raw.
+  Standard sha3/shake API removed (would pass 200B s[] = unsafe with this trick).
+
+### Files
+  fips202.h / fips202.c   — raw keccak only, buffer trick applied
+  k768_kem.h              — API and size constants
+  k768_kem.c              — full streaming KEM (enc + dec, CCA-secure via FO)
+  k768_testdata.h         — PROGMEM pk/sk/H_pk/z (placeholder, fill from keygen tool)
+  ML_KEM_768.ino          — Arduino test sketch
+  keygen_tool_768.c       — PC tool (generates real keypair from pqcrystals-kyber768-ref)
+  compile_keygen_768.py   — Python compile helper
+
+### Expected Results (estimate, before actual Arduino test)
+  Enc time: ~1400-1600ms (50% more than ML-KEM-512's ~934ms, due to K=3 vs K=2)
+  Dec time: ~130-150ms
+  Free RAM: ~370B at runtime
+
+### Status — PASS ON HARDWARE (2026-07-14)
+  Clean run confirmed on Arduino UNO R3. ALL PASS: K_enc == K_dec
+  (both = 40 12 DC DE ED 6D 5E BC). Return code 0.
+  Serial output is now clean (no injected junk, no truncated lines) — the
+  Problem Phase2-C corruption is gone after the K_dec-drop + Serial.flush() fix.
+    Measured dec time:   1798ms (dec runs the full FO re-encrypt internally, so
+                         it costs about the same as enc — the earlier ~140ms
+                         estimate was wrong; dec is NOT cheap for CCA Kyber).
+    Enc time:            not captured in this run's paste (scrolled off).
+    Peak stack:          78B on both enc and dec.
+    Flash:               14418B (44%).
+    Globals:             1916B (93%), 132B free RAM. Fit, but tightest margin
+                         of any algorithm so far (~54B slack over the 78B stack).
+  The "93% / Low memory" IDE warning still shows and is structural/cosmetic
+  (1536B poly buffers + 128B core Serial buffers, neither cuttable from the GUI).
+  poly_tomsg negative-coefficient bug (Problem Phase2-E) was fixed before this
+  run, so the round-trip is correct for any key, not just the test key.
+
+  ML-KEM-768 is DONE. Second NIST algorithm running fully on-chip on the UNO.
+
+---
+
+## ML-KEM-1024 (FIPS 203, K=4) — Implementation (2026-07-14)
+
+### Algorithm Summary
+  Standard:    FIPS 203 (ML-KEM), variant 1024, K=4, 256-bit quantum security
+  pk 1568B, sk (indcpa) 1536B, ct 1568B (u=1408 du=11, v=160 dv=5), eta1=eta2=2
+
+### The central obstacle: ciphertext does not fit on the board (Problem Phase2-D)
+  ct 1568B > EEPROM 1024B + free RAM ~250B. The 768 "park the overflow in BSS"
+  trick fails (544B overflow, and during enc the 3 poly buffers + overflow would
+  be 1536+544 > RAM). dec cannot regenerate u/v (doesn't know r until after it
+  decrypts), so ct MUST be stored somewhere.
+
+### Solution: STREAM the ciphertext over serial (user's choice, 2026-07-14)
+  The PC is a dumb relay carrying the ct — it does NO crypto (matches the KEM
+  channel model and the project's streaming plan).
+    ENC: UNO streams ct out as hex; PC stores it. UNO keeps only 32B K_enc.
+    DEC: PC replays ct back twice (decrypt pass + FO re-encrypt compare pass);
+         UNO pulls it in 16-byte flow-controlled chunks, 8 coeffs at a time.
+  Crypto keeps the same 3 poly buffers (1536B); ct is never fully resident.
+  New code vs 768: 11-bit/5-bit pack+unpack, serial I/O hooks (k1024_put/get/
+  rewind), and host_ct_relay.py on the PC.
+
+### Files
+  claude work/ML-KEM-1024/  (README.txt, keygen_tool_1024.c, compile_keygen_1024.py,
+  host_ct_relay.py; ML_KEM_1024/ has fips202, k1024_kem.h/.c, .ino, k1024_testdata.h)
+
+### Bring-up: validated on PC BEFORE hardware (against liboqs kyber1024 reference)
+  Built a PC harness (pgmspace stub) + reference oracle. Found and fixed:
+    - poly_tomsg negative-coefficient bug (Problem Phase2-E) — the real blocker.
+  Also isolated proofs along the way: bit-packing round-trips; reference decrypts
+  our ct; our u-decompress is byte-exact vs reference.
+  Final PC result: ALL PASS — indcpa round-trip, K_enc==K_dec (FO), tamper detect.
+
+### Status — PASS ON HARDWARE (2026-07-14)
+  Full enc+dec ran on a real Arduino UNO R3, ciphertext streamed over serial.
+  ALL PASS: K_enc == K_dec = 1D BC 3B 84 79 45 AB 2B ...  DEC return code 0.
+    ENC wall-clock: 3046ms
+    DEC wall-clock: 3779ms  (INCLUDES ~196 serial round-trips for the two ct
+                             replay passes; not pure crypto time)
+    Flash 14,568B (45%); RAM 1,886B (92%), 162B free (roomier than 768 — the
+    streaming design needs no g_ct_ovf overflow buffer). "Low memory" cosmetic.
+  ML-KEM-1024 is DONE. The whole ML-KEM/Kyber family (512, 768, 1024) now runs
+  fully on-chip on the UNO — the chip does 100% of the crypto; the PC only relays
+  the ciphertext bytes (the KEM channel), never any secret math.
+
+  HOW TO RE-RUN: upload ML_KEM_1024.ino, CLOSE the Serial Monitor (it locks the
+  port), then on the PC run `python host_ct_relay.py <PORT>`. Read the result
+  from the relay's own console (it prints [uno]/[host] lines), NOT the Serial
+  Monitor. It ends in "RESULT ALL PASS" or a FAIL line.
+
+  Two PC-side relay bugs had to be fixed first (both host-only, not chip bugs);
+  see Problem Phase2-F. The crypto itself was correct on the first real transfer.
+
+---
+
+## SLH-DSA-SHA2-128s (SPHINCS+, FIPS 205) — PC-VALIDATED, HARDWARE RUN PENDING
+
+### Why this one is interesting
+It is the signature family that CAN work on a UNO: pure SHA-256, no floats (unlike
+Falcon, ruled out in Phase2-G), no matrix math. Keys are tiny — pk 32B, sk 64B,
+both in PROGMEM. The problem is the 7856-byte signature, which fits nowhere
+writable on-chip (RAM 2048, EEPROM 1024). See Problem Phase2-H.
+
+### The design: never hold the signature
+  VERIFY: a known-good signature lives in PROGMEM. The verifier pulls it in
+          n=16-byte pieces, front-to-back, recomputes the hypertree root, and
+          compares to pk.root.
+  SIGN:   the signer emits the 7856 bytes in order into a rolling SHA-256; the
+          digest must equal a 32-byte expected digest baked into PROGMEM. Proves
+          byte-exact output without ever storing the signature.
+Both directions consume/produce the signature strictly sequentially, which is
+what makes the whole thing streamable.
+
+### Files
+  claude work/SLH-DSA-128s/
+    SLH_DSA_128s/          — the sketch (.ino + slh_stream.c/.h, slh_sha2.c,
+                             sha2_256.c, slh_dsa_body.h, slh_testdata.h, ...)
+    slh_stream.c           — PC-side twin of the sketch's slh_stream.c (see below)
+    pc_test_stream.c/.exe  — validates the lean paths against the liboqs reference
+    UPLOAD_NOTE.txt        — what to flash and what to read back
+
+  MAINTENANCE TRAP: slh_stream.c exists TWICE — top level (PC test, #includes
+  slh_dsa.c from liboqs) and SLH_DSA_128s/ (sketch, #includes slh_dsa_body.h and
+  has SLH_MIN_BUILD guards). They differ ONLY by those two things. Any edit to the
+  lean block must be applied to BOTH or the PC test stops testing what the chip
+  runs. Regenerate the top-level one from the sketch copy rather than hand-editing.
+
+### RAM engineering (this is the whole story — see Problem Phase2-I)
+First hardware run crash-looped ("=== SL=== SL") because the STACK overflowed;
+the IDE's "leaving 1624 bytes" only counts globals and measures nothing about it.
+Peaks were ~1994 B (verify) and ~2136 B (sign) against 1624 B free.
+
+  What made it fit:
+    - slh_rd_t / rd_next: read the signature 16 B at a time from the source
+      instead of buffering a 704 B hypertree layer or a 208 B FORS tree.
+    - Fold the k=14 FORS roots into the pk_fors hash as each appears (open-codes
+      h_t = sha2_256_tl) instead of a 224 B roots buffer. In verify_lo AND
+      fors_stream.
+    - base_2b_u8 / wots_csum_u8: WOTS values are nibbles (lg_w=4 in every FIPS
+      205 param set); the reference stores them in uint32_t. -105 B in the
+      deepest frame.
+    - fors_stream is __attribute__((noinline)) — LOAD-BEARING. The Arduino AVR
+      core builds with -flto; inlined, its ~490 B of buffers stay live through
+      the hypertree phase that follows.
+    - The .ino keeps verify/sign in separate noinline functions and scopes pk/sk
+      to the call that needs them.
+
+  Measured (avr-gcc 7.3 -fstack-usage + call-graph walk over the LINKED elf;
+  unlinked .o files give a useless edge-free graph):
+    verify_lo frame  1156 -> 607 B      sign_lo frame 1068 -> 373 B
+    verify peak     ~1994 -> 1448 B     sign peak    ~2136 -> 1458 B
+    worst ISR adds 23 B. Free RAM = 2048 - 443 globals = 1605 B -> ~130 B margin.
+    Flash 27786 B (86%).
+
+  NOTE for the rest of Phase 2: the lean paths open-code h_t as sha2_256_tl, so
+  they are SHA-2 category-1 only (128s/128f). A SHA-512 param set would need the
+  512 variants. SLH_NO_SHA512 is defined in slh_port.h to keep the 512 state out
+  of slh_var_t.
+
+### PC validation (against the liboqs slh_dsa_c reference)
+  reference sig SHA-256      : EAB77239FBDCF22FCD3C51A66724D166FCC43F166E2B438443381AB9BA6D2310
+  LEAN SIGN  -> byte-identical digest to the reference    PASS
+  LEAN VERIFY (good sig)     -> 1                          PASS
+  LEAN VERIFY (tampered)     -> 0, checked at 12 offsets across R / FORS /
+                                hypertree, plus wrong message and wrong pk  PASS
+  (The shipped pc_test_stream.c only tampers inside FORS; the hypertree offsets
+  were checked with a scratch sweep. Worth folding into pc_test_stream.c.)
+
+### Status (2026-07-16) - VERIFY PASSES ON HARDWARE; SIGN WORKS BUT TAKES ~13 HOURS
+  Real Arduino UNO R3:
+    [VERIFY] ret=1  ms=25465  PASS
+    [VERIFY] peak stack=1481B  untouched margin=142B
+  The RAM re-engineering worked and the static analysis was accurate to 10 B
+  (predicted 1471, measured 1481). Free RAM 1623 B, globals 424 B.
+  (The banner printing twice is normal: opening Serial Monitor toggles DTR and
+  resets the board.)
+
+  SIGN: correct but SLOW. Measured by counting SHA-256 compressions on PC and
+  calibrating against the 25465 ms verify:
+    verify_lo         2,199 compressions -> 25,465 ms = 11.58 ms/compression
+    sign_lo       3,970,586 compressions -> ~12.8 HOURS
+    reference sign 2,218,169 compressions
+    sign/verify = 1806x  -- this is what "s" (small-sig/slow-sign) MEANS: verify
+    walks ONE path per tree; sign BUILDS every tree (FORS 14x4096 leaves, then
+    7 hypertree layers x ~512 WOTS leaves x 525 hashes each).
+  The earlier "expect MINUTES" note was WRONG - an estimate never checked.
+  Counting takes 40 seconds; do it BEFORE flashing. See Problem Phase2-J.
+
+  TWO KNOWN, UNATTEMPTED SPEEDUPS (~2-3 h total if both done):
+   1. We are 1.79x the reference signer because sign_lo re-derives each layer root
+      (the price of dropping the 704 B layer buffer). Computing the auth path AND
+      the root in ONE treehash pass instead of two recovers most of it (~7 h), but
+      needs a 144 B buffer against only ~165 B of sign margin.
+   2. sha2_256_compress is ~185,000 cycles at 16 MHz; a good AVR SHA-256 is
+      20-30k. That is the bill for the -18 KB Flash win (rolling up the unrolled
+      reference). Partial unrolling within the ~4.5 KB Flash headroom: 2-4x.
+
+  PLAIN-WORDS WRITE-UP: claude work/SLH-DSA-128s/REPORT.md
+
+---
+
+## SLH-DSA-SHA2-128f (SPHINCS+, FIPS 205) — SIGN ON-CHIP, PC-VALIDATED, AWAITING RUN
+
+### Why this was the fast win
+ZERO new crypto. Same slh_stream.c, same SHA-256, same streaming design as 128s
+— only the parameter set changes (`&slh_dsa_sha2_128f`) plus retuned SLH_MAX_*.
+Built and PC-validated in one sitting.
+
+### The s vs f trade, measured (not guessed)
+                  sig      verify        sign
+  128s          7856B      25.5 s      12.8 HOURS   (measured verify on hardware)
+  128f         17088B      72.5 s      ~38 min      (predicted from block counts)
+128f signs ~20x faster for a ~2.2x bigger signature. Why: shallow FORS trees
+(a=12->6) and a tall hypertree of tiny subtrees (d=7->22, hp=9->3). Signing cost
+is dominated by BUILDING trees, so shallow trees win big.
+  128s sign: 3,970,708 SHA-256 compressions
+  128f sign:   196,955 SHA-256 compressions
+
+### KEY FINDING: 128f VERIFY CANNOT RUN ON THE UNO — and it is a flash wall
+  sketch code           19930 B
+  + 128f signature      17088 B
+  = 37018 B   vs   32256 B flash   -> OVER by 4762 B
+Even stripping the entire sign path (~4 KB) still leaves it ~700 B over. So the
+chip CAN PRODUCE a signature it has NO ROOM TO HOLD. On-chip verify would need
+the signature relayed in from a PC (like ML-KEM-1024 does with its ciphertext).
+SIGN needs no stored signature — only a 32-byte expected digest — so that is
+what the sketch does, and it is the expensive half anyway.
+
+### Files — NOTE: no duplicate slh_stream.c this time
+  claude work/SLH-DSA-128f/
+    SLH_DSA_128f/            the sketch (sign only)
+    gen_slh_testdata_128f.c  makes slh_testdata.h (keys+msg+digest, NO sig[])
+    pc_test_128f.c/.exe      validates the lean core vs the liboqs reference
+    UPLOAD_NOTE.txt
+  The PC test compiles the SKETCH'S OWN .c files with the SKETCH'S OWN tuned
+  slh_var.h, because slh_port.h only sets SLH_MIN_BUILD when ARDUINO is defined.
+  So it tests exactly what the chip runs AND proves the tightened SLH_MAX_* do
+  not overflow — in one build. Avoids the 128s dual-copy trap entirely. Do this
+  for every future algorithm.
+
+### slh_var.h retuned for 128f (these bound every stack array — must be exact)
+  SLH_MAX_K 14->33   (more FORS trees)      SLH_MAX_HP 9->3  (tiny subtrees)
+  SLH_MAX_A 12->6    (shallow FORS)         SLH_MAX_M  30->34
+Net effect on RAM is a WIN: tb 208->112 B, xmss_node_lo h[] 144->48 B, against
+vi[] 56->132 B.
+
+### Measured on AVR (avr-gcc 7.3, IDE-equivalent flags)
+  Flash        17424 B (54%)   <- verify path gc'd away; 14 KB spare
+  Globals        451 B -> 1597 B free for stack
+  sign peak     1346 B + 23 B ISR = 1369 B  -> MARGIN 228 B (roomier than 128s)
+  frames: sign_lo 377, fors_stream 594, wots_pk_leaf_inc 257, xmss_node_lo 88
+
+### PC validation (against liboqs slh_dsa_c reference) — ALL PASS
+  ref  sig SHA-256 : A4EFB5168666B5A31E70270BBC976EF1654EE9838E8483C4F6DAA95313694340
+  lean sig SHA-256 : same -> BYTE-IDENTICAL, 17088 B emitted
+  sketch digest matches slh_testdata.h; lean verify good=1; tamper rejected at
+  11 offsets across R/FORS/hypertree; wrong message + wrong pk rejected.
+
+### Status - PASS ON HARDWARE (2026-07-16)
+Real Arduino UNO R3, SIGN fully on-chip:
+  [SIGN] emitted 17088B  ms=2278105  seconds=2278
+  [SIGN] got dg: A4EFB5168666B5A31E70270BBC976EF1654EE9838E8483C4F6DAA95313694340
+  [SIGN] exp dg: A4EFB5168666B5A31E70270BBC976EF1654EE9838E8483C4F6DAA95313694340
+  [SIGN] PASS (signature digest matches)
+  [SIGN] peak stack=1407B  untouched margin=208B
+  === ALL PASS ===
+Flash 16592B (51%), globals 432B, 1616B free. Digest BYTE-EXACT.
+
+THE TIMING MODEL IS VALIDATED. Predicted 2281 s (PC block counts x the
+128s-verify-derived 11.58 ms/compression); measured 2278 s -- off by 3 SECONDS
+on a 38-minute run (0.13%). Peak stack predicted 1369 B, measured 1407 B (+38 B).
+=> Any remaining algorithm can be priced BEFORE flashing: count SHA-256
+compressions on PC (-DSLH_EXPERIMENTAL) x 11.58 ms.
+
+---
+
+---
+
+### 2026-08-31 — PQC-Restore WP5, PAUSED (toolchain broken, not a code problem)
+
+WP5 (fault/power-interruption evaluation) started. Before it can mean
+anything, closed a real gap WP3 left open: WP3's demo only proved
+resuming gives the SAME final key, but it always redid the ENTIRE
+encapsulation from the recovered seed -- it never actually skipped
+completed rows. Wrote src/resumable_enc_body.h (k512_row_enc,
+k512_v_enc, k512_kem_enc_resumable) implementing real skip-ahead resume,
+and pc_test/pc_resume_test.c to prove it both correct AND actually
+cheaper (fewer keccak_f1600 calls) at 3 interruption points. Code
+written, checked against k512_kem_body.h/checkpoint_body.h's real
+function signatures, but NOT yet compiled or run.
+
+Blocked: this machine's MSYS2 UCRT64 gcc 15.2.0 cannot compile ANYTHING,
+not even `int main(void){return 0;}` -- cc1.exe launches and dies with
+zero output. Direct invocation confirmed Windows exit code -1073741511
+(0xC0000139, STATUS_ENTRYPOINT_NOT_FOUND): a DLL cc1.exe depends on
+(likely libisl/libgmp/libmpfr/libmpc/zstd) is present but missing an
+expected symbol -- the standard signature of a partial/mismatched MSYS2
+package update. Confirmed independently in both my sandboxed tool
+environment and the user's own live PowerShell terminal, so this is a
+real machine-level toolchain problem, not a sandbox artifact.
+
+Fix given to user: run `pacman -Syu` (repeatedly, reopening the MSYS2
+UCRT64 shell each time it asks) then `pacman -S --needed
+mingw-w64-ucrt-x86_64-gcc`, then re-verify cc1.exe --version exits 0.
+
+WP5 paused at the user's request until the toolchain is fixed. See
+WP5-fault-interruption-evaluation/README.txt for full resume
+instructions and the exact build command to run once gcc works again.
+
+---
+
+## Session 2026-12-04 — ML-KEM fixes ported, checked against NIST vectors
+
+Ported NW-3 (16-bit int), NW-4 (CBD aliasing) and NW-1 (constant-time FO
+select) into claude work: method5_kyber512_kem, ML-KEM-768 (both copies),
+ML-KEM-1024.
+
+New test method (no PC gcc or simulator needed): claude work/tools/
+mlkem_nist_test compiles the real KEM .c files with Arduino's avr-gcc and
+runs them in a small ATmega328P emulator (emu.js, Node) against NIST ACVP
+vectors. Commands: node run.js 25 | node run.js timing | node run.js testdata
+
+Result: before, 0/25 ciphertexts matched and valid ciphertexts were
+rejected, for all three sizes. After, 25/25 and 5/5 valid decapsulations.
+Sketches compile (flash / globals): 512 12854/1824, 768 14516/1916,
+1024 14666/1886 bytes.
+
+Pending: real-hardware run (claude work/HARDWARE_CHECK_mlkem_fixes.txt).
+Old timings and PASS claims for these three predate the fixes.
+Open: NW-7 (reject key not FIPS 203), NW-8 (division timing). Decapsulation
+of modified ciphertexts therefore still differs from NIST.
+
+Later the same day: NW-7 and NW-8 fixed. ACVP now 25/25 encapsulation and
+10/10 decapsulation per size (emulator). Sketches (flash / globals):
+512 13090/1824, 768 14220/1916, 1024 15024/1886 bytes. Emulator stack use
+is about unchanged for 512/768 and about 18 B deeper for 1024.
+Still open: NW-9 (poly_frommsg branch), NW-10 (__mulhisi3 timing), so
+decapsulation is NOT constant-time yet. New tool modes: node run.js ct |
+node run.js where.
+
+Then NW-9 and NW-10 fixed: decapsulation cycle count is now identical across
+messages and valid/tampered under one key (emulator). ACVP still passes.
+Sketches (flash / globals): 512 13070/1824, 768 14200/1916, 1024 15004/1886.
+Predicted dec at 16 MHz: 1.13 s / 2.01 s / ~3.19 s (1024 without serial).
+Next: real-UNO run, then WP5 (needs PC gcc fixed).
+
+## Session 2026-12-05 — first UNO run of the fixed ML-KEM code
+768 PASS (dec 2011 ms, peak stack 80 B). 1024 PASS (enc 3010 ms, dec
+4402 ms with serial). Method 5 (512) FAILED: stack overflow (NW-11).
+Fixed (low-stack fips202 + m'/r' in BSS); passes in simulation, board
+re-run pending. New tool: node sim_sketch.js <ino.elf> "<end text>".
+Re-run done: 512 PASS on the UNO (enc 1047 ms, dec 1298 ms valid / 1297 ms
+tampered, free RAM 134 B). All three ML-KEM sizes now pass on hardware.
+
+## Session 2026-12-05 (b) — PQC-Restore updated, FIPS 203 work started
+Ported NW-1..NW-11 core into new-work/02-PQC-Restore (see NW-12 in
+problem_faced.txt). 25 NIST vectors pass on WP0-baseline. WP5 resume logic
+checked in the emulator for the first time: PASS, stack fixed.
+New new-work/03-FIPS203-and-side-channel: ek check and dk hash check
+(NIST 10/10 each, 512), k512_wipe(), encapsulation leak check
+(node run.js encwhere: no secret-dependent timing). Emulator only.
+Open: on-chip keygen, randomness, masking, faults, 768/1024.
+
+## Session 2026-12-05 (c) — ML-KEM-512 key generation on the chip (started)
+Folder: claude work/ML-KEM-512-keygen (copy of the fixed 512 core plus
+k512_keygen_body.h; method5 itself is unchanged). FIPS 203 KeyGen_internal,
+one row of t = A*s + e at a time, using the same 3 poly buffers.
+Input: 32-byte seed d. Output: EEPROM[0..799] = ek, [800..831] = H(ek).
+z is not needed until decapsulation and is not handled yet.
+Emulator only: NIST keyGen vectors 25/25, encapsulation still 25/25,
+15.6-16.0 M cycles (~1 s at 16 MHz, EEPROM write time not included).
+IDE-style build: 8510 B flash, 1807 B globals, 123 B lowest free stack
+(no interrupts). Test: node test/test_keygen.js
+Pending: real-UNO run (ML-KEM-512-keygen/HARDWARE_CHECK.txt).
+Next: decapsulation from the seed (blocked by Problem KG-2), 768/1024.
+Real UNO (2026-12-05): KeyGen PASS, NIST match, 982 ms, 131 B untouched RAM.
+(Time with fresh EEPROM writes not observed.)
+
+## Session 2026-12-05 (d) — ML-KEM-512 decapsulation from the seed
+Folder: claude work/ML-KEM-512-decaps (k512_decaps_body.h: k512_seed_dec).
+No sk or pk stored: s from d, v computed as s.(A'r) + e.r, so no t needed.
+Needs ct in EEPROM[0..767], rho + H(ek) at [768..831] from keygen, d and z.
+Emulator only: 25/25 valid, 75/75 tampered (reject key checked with Node
+SHAKE256), same cycles valid/tampered and over 12 messages, 40.8-41.7 M
+cycles. Sketch: 12938 B flash, 1871 B globals, 57 B untouched stack.
+Test: node test/test_decaps.js. Pending: real UNO (HARDWARE_CHECK.txt).
+Real UNO (2026-12-05): seed decaps ALL PASS. 2565 ms valid and tampered,
+65 B untouched RAM. KG-2 is solved on hardware.
+
+## Session 2026-12-05 (e) — live key exchange UNO <-> PC
+Folder: claude work/ML-KEM-512-live. UNO: keygen, sends ek (hex), receives
+ct in 32-byte chunks ('?' = send next) into EEPROM, decaps, sends K.
+PC: live_exchange.py with kyber-py 1.2.0 (independent library, in vendor/).
+Emulator: same sketch binary, 3 honest rounds MATCH, tampered rejected,
+60 B untouched stack (with receive interrupts, without timer interrupt).
+Flash 11920 B, globals 1871 B. emu.js got an optional interrupt hook
+(sim_live.js uses it). Pending: real UNO (HARDWARE_CHECK.txt).
+Demo only: public test seed, and K is sent over serial to compare.
+Real UNO (2026-12-06): live exchange with kyber-py ALL PASS. 3/3 keys match,
+tampered ct rejected, 2565-2566 ms per decaps, 68 B untouched RAM.
+
+## Session 2026-12-06 — randomness measurement started
+Folder: claude work/randomness. NOISE_COLLECT.ino streams raw samples
+(W watchdog jitter, A floating A0, T temperature); collect.py saves them;
+analyze.py gives SP 800-90B most-common-value and Markov estimates plus a
+compression check (upper limits only; test_analyze.py 4/4). No random
+generator built yet: measure first. Pending: real-UNO collection.
+Real UNO noise (2026-12-06): pin and temp rejected. Watchdog at most ~5.2
+bits per sample (2nd difference; raw bytes overstate it), 16.8 ms per sample.
+Next: restart test (restart.py), then a SHA3-conditioned seed generator.
+
+[2026-12-07] randomness: restart test PASS on UNO (reset, not power-off): 138/200 distinct first samples (random ~139), 0 identical runs, worst position 7 (random ~5-6). Watchdog is the only usable source; credit <=1 bit/sample. Next: seed generator (SHA3 over several hundred samples, stuck-source check).
+
+### ML-DSA-44 (FIPS 204) - FEASIBILITY, 2026-12-07 (paper study, no hardware run yet)
+  Folder: claude work/ML-DSA-44/   Full analysis: FEASIBILITY.txt
+  Sizes [exact]: pk 1312, sk 2560, sig 2420.  k=l=4, q=8380417, eta=2.
+  Flash: not a wall (sig fits next to code -> on-chip verify possible).
+  RAM: THE wall. One poly = 1024 B (int32) / 768 B packed; chip fits ~2.
+        Verify design ~1.8-1.9 KB packed, margin < 250 B (on paper).
+  Time [ESTIMATE]: verify ~3-7 s, sign ~35-70 s (NOT hours, unlike SLH-DSA).
+  compile check (avr-gcc 7.3.0): Keccak 3816 B flash, NTT+zetas 2613 B.
+  NEXT: user runs BENCH_NTT (UPLOAD_NOTE.txt) -> replace estimates with measurements.
+  Problem logged: Phase2-L.
+  [2026-12-07 HARDWARE] BENCH_NTT: montmul 39 us, NTT 46 ms, invNTT 45.6 ms,
+  Keccak-f 26.9 ms, free RAM 116 B. Re-priced: verify ~4-5 s, sign ~1 min.
+  Keccak (not NTT) dominates. RAM margin ~0 -> next test = RAM, not speed.
+  [2026-12-07] RAM_PROBE built: real verify layout = 1786 B globals, ~262 B stack room.
+  Found: verify needs TWO Keccak states (stream + running hash). Math blocks PC-proven
+  (half-NTT from flash z, streamed sampling, packed invNTT). Prediction: margin 70-120 B.
+  Awaiting hardware: claude work/ML-DSA-44/RAM_PROBE/UPLOAD_NOTE.txt
+  [2026-12-07 HARDWARE] RAM_PROBE: matrix-row loop FITS. stack peak 63-86 B, margin 135 B,
+  FULL ROW 946 ms (x4 rows = 3.8 s). Packed invNTT 47 ms (packing is free).
+  ML-DSA-44 verify RAM wall cleared; est. whole verify ~5.5-6.5 s. Next: PC verify vs
+  liboqs for byte-exactness, then flash it.
+  [2026-12-07 DOCS] Clean reports written: claude work/PQC_on_UNO_STATUS_REPORT.md (all 10
+  algorithms, status + evidence) and claude work/ML-DSA-44/REPORT.md (full ML-DSA-44 study).

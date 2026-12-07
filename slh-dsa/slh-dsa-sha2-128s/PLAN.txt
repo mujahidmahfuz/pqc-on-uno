@@ -1,0 +1,80 @@
+SLH-DSA-SHA2-128s (SPHINCS+, FIPS 205) on Arduino UNO R3 — PLAN
+================================================================
+Target: FULL sign + verify on the UNO, fully self-contained (no PC at runtime).
+This is the one NIST signature family that can plausibly do this: pure hashing,
+no matrices, no floating point, naturally streamable.
+
+WHY THIS ONE (vs Falcon / ML-DSA)
+---------------------------------
+  Falcon signing  = impossible on UNO (needs <40KB RAM + double FFT). See Phase2-G.
+  ML-DSA signing  = integer but RAM-heavy (many polys); harder to stream. Later.
+  SLH-DSA signing = pure SHA-256 hash chains + Merkle trees. Small working set,
+                    naturally sequential -> streamable. FEASIBLE (but slow).
+
+SIZES (confirmed)
+-----------------
+  Public key (PK):   32 bytes   (PK.seed 16 + PK.root 16)      -> PROGMEM, 0 RAM
+  Secret key (SK):   64 bytes   (SK.seed + SK.prf + PK.seed + PK.root) -> PROGMEM
+  Signature:       7856 bytes   -> DOES NOT FIT: EEPROM=1024, RAM=2048. Must stream.
+  Hash:            SHA-256 (SHA2 variant), output truncated to n=16 bytes.
+
+PARAMETERS (SLH-DSA-SHA2-128s, from FIPS 205)
+---------------------------------------------
+  n   = 16     (hash output / node size, bytes)
+  h   = 63     (total hypertree height)
+  d   = 7      (hypertree layers)   -> h' = h/d = 9 (each subtree height)
+  a   = 12     (FORS tree height)   -> t = 2^12 = 4096 leaves per FORS tree
+  k   = 14     (number of FORS trees)
+  lg_w= 4      (Winternitz w = 16)  -> WOTS+ len = 35 (len1=32, len2=3)
+  m   = 30     (message digest bytes)
+  Security category 1.
+
+  Signature layout (7856 B), produced/consumed in THIS order:
+    R              : n = 16 B           (randomizer)
+    FORS sig       : k*(1+a)*n = 14*13*16 = 2912 B
+    HT sig         : d*(len + h')*n = 7*(35+9)*16 = 4928 B
+    total          : 16 + 2912 + 4928 = 7856 B   (checks out)
+
+THE TWO OBSTACLES (face first)
+------------------------------
+  1. 7856 B signature fits nowhere writable on-chip (EEPROM 1024 / RAM 2048).
+     -> SOLUTION: never hold the whole signature.
+        VERIFY: known-good signature sits in PROGMEM (flash, 30KB, 0 RAM); read
+                directly, stream through the verifier, compare recomputed root
+                to PK.root.
+        SIGN:   emit bytes in order into a rolling SHA-256; compare final digest
+                to an expected digest (precomputed on PC, 32 B in PROGMEM).
+                No full signature ever stored. (Optionally mirror last 1KB into
+                EEPROM for spot-checks.)
+  2. Signing is SLOW and the time is unknown. 128s ("small sig, slow sign")
+     computes on the order of ~10^6 SHA-256 blocks (FORS 14x4096 leaves + 7-layer
+     hypertree of WOTS+ Merkle trees). On a 16 MHz AVR this may be MINUTES.
+     -> Acceptable for "possible on a tiny device", but MUST be measured, not
+        guessed. Verify is far cheaper (~thousands of hashes -> seconds).
+
+RAM BUDGET (estimate, streaming design)
+---------------------------------------
+  SHA-256 state(s): ~120 B each, a few live at once
+  Merkle/FORS tree hashing stack: height <=12 nodes * 16 B ~ 192 B
+  WOTS+ chain scratch, ADRS (22 B SHA2 compressed), indices, msg digest: small
+  Expected working RAM ~600 B - 1 KB. Fits 2 KB. (SPHINCS+ is RAM-light.)
+
+FLASH BUDGET (estimate)
+-----------------------
+  known signature in PROGMEM: 7856 B (24% of flash) for the VERIFY test vector
+  + SPHINCS+ code + SHA-256: ~8-12 KB
+  + PK/SK/msg/expected-digest: ~130 B
+  Total ~ 16-20 KB of 30 KB usable. Should fit; watch it.
+
+BUILD ORDER (Kyber lesson: PC-validate BEFORE hardware)
+-------------------------------------------------------
+  Step 1: PC reference SLH-DSA-SHA2-128s, byte-exact vs official FIPS 205 KATs.
+          (keygen, sign, verify all matching known-answer test vectors.)
+  Step 2: AVR SHA-256 (small, standard).
+  Step 3: Port streaming sign + verify to UNO (PROGMEM sig + rolling-hash design).
+  Step 4: Measure sign time, verify time, RAM, flash. Document.
+
+Files (to be created)
+---------------------
+  PLAN.txt              — this file
+  (PC harness + ref, then UNO sketch + sha256.c/h + slh_dsa.c/h + testdata.h)

@@ -1,0 +1,61 @@
+HARDWARE CHECK - ML-KEM fixes (2026-12-04)
+===========================================
+Fixed: NW-3 (16-bit int), NW-4 (noise sampling), NW-1 (timing leak).
+So far tested ONLY in an emulator, NOT on a real UNO.
+Please upload each sketch and write the real output under "RESULT".
+
+1) method5_kyber512_kem          Serial Monitor: 9600
+   Expect: K_enc starts 33D572DE5A852434
+           K match: PASS
+           K changed: PASS
+           ALL PASS
+   Note both "KEM dec" times: valid and tampered should be about equal.
+   RESULT (2026-12-05, real UNO): *** SOME TESTS FAILED ***
+     enc 915 ms, tampered dec 1139 ms, tamper rejected, K changed PASS.
+     K_bad matches the expected FIPS value for all 32 bytes.
+     Top half of the output (K match, valid dec) still needed.
+   FIX (stack overflow, NW-11): re-upload sketch 1. Expect "Free RAM: 134 B",
+   K_dec = K_enc, "ALL PASS", dec about 1.29 s.
+   RESULT after fix (2026-12-05, real UNO): ALL PASS. Free RAM 134 B,
+     enc 1047 ms, dec 1298 ms (valid) / 1297 ms (tampered), K_enc = K_dec,
+     K_bad matches the expected FIPS value.
+
+
+
+
+2) ML-KEM-768/ML_KEM_768         Serial Monitor: 115200
+   Expect: [ENC] K[0..7]: 40 12 DC DE ED 6D 5E BC
+           EEPROM[0..7]:    59 B6 B1 0A F8 4A 21 F2
+           EEPROM[960..7]:  87 3F 54 E6 4A C0 12 9C
+           g_ct_ovf[0..7]:  5C 91 49 53 E1 FD D9 EC
+           Return code 0, ALL PASS
+   The three ciphertext lines are the real test. K and ALL PASS alone
+   do not show the ciphertext is correct.
+   RESULT (2026-12-05, real UNO): ALL PASS, return code 0, dec 2011 ms,
+     peak stack 80 B, K and g_ct_ovf match. The two EEPROM lines were not
+     in the pasted part yet.
+
+
+
+3) ML-KEM-1024/ML_KEM_1024       Upload, CLOSE Serial Monitor, then:
+   python host_ct_relay.py COM3
+   Expect: K[0..7] 1D BC 3B 84 79 45 AB 2B (enc and dec)
+           return code 0, ALL PASS
+   The relay stores the ciphertext. Its first 8 bytes should be
+   F6 1E D5 B4 67 FE FC F4  (the relay may not print them).
+   RESULT (2026-12-05, real UNO): ALL PASS, return code 0. enc 3010 ms,
+     dec 4402 ms (wall clock, with serial). Ciphertext lines agree with the
+     emulator (compared by eye). The printed 32-byte KENC is one hex digit
+     short (63) - probably lost in transfer, not confirmed.
+
+
+
+UPDATE: NW-7 and NW-8 are now fixed too. The expected values above are the
+same. Decapsulation is slower than before (about +0.1 s / +0.2 s / +0.3 s).
+For 1024 the relay now replays the ciphertext three times, not two.
+Watch 1024 for resets or garbled output: its stack got about 18 B deeper.
+
+LATEST: NW-9 and NW-10 are fixed too. The expected values are unchanged.
+This is the code to flash. Predicted "dec" times: about 1.13 s (512),
+2.01 s (768), 3.19 s plus serial transfer (1024). In sketch 1, the valid
+and tampered "KEM dec" times should match to within a millisecond or two.

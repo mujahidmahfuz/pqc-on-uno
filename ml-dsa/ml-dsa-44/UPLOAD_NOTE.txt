@@ -1,0 +1,32 @@
+ML-DSA-44 - BENCH_NTT  (upload note)
+====================================
+WHAT THIS IS
+  A speed test only. It does no cryptography. It measures, on the real UNO:
+    1. one Dilithium Montgomery multiply
+    2. one full NTT and one inverse NTT (256 coefficients, 32-bit)
+    3. one Keccak-f[1600] permutation
+  These three numbers let me price ML-DSA-44 verify and sign before writing it.
+
+UPLOAD
+  1. Open  claude work\ML-DSA-44\BENCH_NTT\BENCH_NTT.ino  in the Arduino IDE.
+     (the other 3 files in that folder open as tabs automatically)
+  2. Board: Arduino Uno.  Upload.
+  3. Serial Monitor at 115200 baud. Output appears once, takes a few seconds.
+
+EXPECTED SHAPE (numbers will differ; the lines should look like this)
+  === BENCH_NTT (ML-DSA-44 feasibility) ===
+  free RAM at start: <number>
+  [MUL ] 1000 montmul us=<number>
+  [NTT ] 3 ntt us=<number>
+  [INTT] 3 invntt us=<number>
+  [KECC] 20 permutations us=<number>
+  free RAM at end: <number>
+  === DONE ===
+
+COMPILE CHECK ALREADY DONE (avr-gcc 7.3.0, ATmega328P, -Os)
+  Keccak code 3816 B, bench code+zeta table 2613 B, RAM buffers 1704 B.
+  The Arduino core adds a little RAM on top, so "free RAM" should be a few
+  hundred bytes. If the sketch resets in a loop, tell me - that means RAM.
+
+PASTE THE OUTPUT BELOW THIS LINE
+------------------------------------------------------------------

@@ -1,0 +1,220 @@
+ML-DSA-44 ON ARDUINO UNO R3 - FEASIBILITY (written 2026-12-07)
+================================================================
+STATUS: paper study + BENCH_NTT measured on real UNO (2026-12-07). Full ML-DSA-44 not yet built.
+Every number is tagged:
+  [EXACT]    computed from the FIPS 204 parameters, cannot be wrong
+  [MEASURED] taken from avr-gcc output on this PC
+  [ESTIMATE] my reasoning; must be replaced by a hardware number
+  [ASSUMED]  taken from memory/spec, not re-checked this session
+
+PARAMETERS [EXACT]
+  q=8380417 (23 bits)  n=256  k=l=4  eta=2  tau=39  beta=78  omega=80
+  gamma1=2^17  gamma2=(q-1)/88  d=13
+  pk = 32 + 4*320                      = 1312 B
+  sk = 128 + 4*96 + 4*96 + 4*416       = 2560 B   (s1, s2, t0)
+  sig= 32 + 4*576 + 84                 = 2420 B   (c~, z, hint)
+
+THE THREE WALLS
+---------------
+WALL 1 - FLASH:  NOT a wall.   [EXACT/MEASURED]
+  pk 1312 + sk 2560 + sig 2420 = 6292 B of data.
+  Keccak 3816 B + NTT/bench 2613 B (incl. 1024 B zeta table) = 6429 B.
+  Even doubling the code we stay under ~20 KB of 32256 B.
+  UNLIKE SLH-DSA-128f: the signature DOES fit in flash next to the code,
+  so on-chip VERIFY with the signature baked into PROGMEM is possible.
+
+WALL 2 - RAM (the real one):   [EXACT numbers, ESTIMATE design]
+  One polynomial = 256 coefficients of 23 bits.
+    as int32  = 1024 B   (half the chip)
+    packed 3B =  768 B
+  Reference code needs ~10+ polys live. We have room for about TWO.
+  Smallest design I can see (verify, one matrix row at a time):
+    accumulator poly (full)                1024 B   (or 768 packed)
+    NTT scratch, HALF poly                  512 B   (or 384 packed)
+      - trick: layer 1 of the NTT is done straight from z in flash,
+        so only one 128-coefficient half is ever in RAM
+    Keccak state                            200 B   (+48 B scratch)
+    sparse challenge c (39 positions+signs)  ~47 B
+    stack + globals                        ~300 B   (Phase-1 style budget)
+    ---------------------------------------------
+    int32 version  ~2090 B  -> DOES NOT FIT
+    packed version ~1780-1900 B -> fits ON PAPER, margin < ~250 B
+  Compare: SLH-DSA-128f sign margin was 208 B and worked, so this is not
+  hopeless, but every poly op must unpack/pack on the fly.
+  Why only one poly of accumulator: the final inverse-NTT layer mixes both
+  halves, so w'_i must exist whole before UseHint/w1Encode.
+
+WALL 3 - TIME:   [ESTIMATE - the guesses in this section are SUPERSEDED, see HARDWARE RESULTS at the bottom]
+  AVR has no 32x32 multiplier. Dilithium's Montgomery reduction needs
+  32x32->64, which gcc turns into slow libgcc calls. Cost per NTT:
+    naive C        ~100-200 ms   (guess)
+    hand-tuned asm  ~30-60 ms    (guess)
+  Keccak-f[1600] on this chip: wiki says ~12-25 ms/call [ASSUMED, check].
+  ONE MEASURED number would pin all of this: run BENCH_NTT (see below).
+
+  VERIFY (sig in flash, matrix row at a time):
+    16 NTT of z (cannot cache NTT(z_j): 4 polys would not fit) + 4 inverse
+    = 20 NTT-equivalents
+    Keccak permutations: ExpandA 16 polys x ~4.8 = ~77, SampleInBall 1,
+    mu ~2, w1 hash ~7  => ~87  (+10 if tr is hashed from pk instead of
+    stored in flash)
+    => about 20 NTT * 0.1-0.2 s + 87 perm * 0.012-0.025 s
+    => roughly 3-7 s [ESTIMATE].  PRACTICAL, far better than SLH-DSA-128s (25 s).
+
+  SIGN (sk in flash, streaming output):
+    Rejection loop, expected ~4.25 attempts for ML-DSA-44 [ASSUMED, FIPS 204 table].
+    z cannot be emitted until ALL checks pass, and the checks need
+    A*y twice (once to get c~, once for the w0 / ct0 / hint checks),
+    because w (4 polys = 4096 B) cannot be stored.
+    Per attempt ~ 2 x (20 NTT + ~157 Keccak perms), final pass emits z.
+    => ~170 NTT + ~1300 perms over a whole signing
+    => roughly 35-70 s [ESTIMATE].
+    Surprisingly NOT hours - unlike SLH-DSA. RAM, not speed, is the risk.
+
+OTHER OBSTACLES (problem_faced.txt material)
+  O1  c*s1, c*s2, c*t0 : c has only 39 non-zero (+-1) coefficients, so do it
+      directly in coefficient domain (39 shifted adds). Avoids storing NTT(c)
+      (a whole extra poly). s1/s2/t0 are unpacked from flash on demand.
+  O2  Signature cannot be emitted early. z_j must be held back until the
+      hint count <= 80 and all norm checks pass, so signing is 3 passes.
+  O3  Randomness: hedged signing needs 32 random bytes. UNO has none; use
+      the deterministic variant (rnd = 0^32) for the test, as in your
+      ML-KEM work. Document it.
+  O4  Constant time: the rejection loop leaks by design (allowed by spec),
+      but table lookups / branching on secret s1,s2 are a side-channel
+      concern on a device in someone's hand. Note, do not fix yet.
+  O5  Header bug found: ML-KEM-768 fips202.h declares each function twice
+      (first without extern "C"). Breaks if included from C++ .ino.
+      Fixed ONLY in the ML-DSA-44 copy; original untouched.
+
+VERDICT (provisional)
+  Verify: LIKELY FEASIBLE  (flash fine, time seconds, RAM tight but OK on paper)
+  Sign:   POSSIBLE BUT RISKY (RAM margin tiny, ~1 min, 3-pass design)
+  Neither confirmed until BENCH_NTT is run and a real implementation exists.
+  Do NOT write the full implementation before BENCH_NTT numbers come back
+  (same rule as 128f: one measured constant, then price the rest).
+
+NEXT STEPS
+  1. Run BENCH_NTT on the UNO (see UPLOAD_NOTE.txt). Paste output.
+  2. Replace the [ESTIMATE] times above with measured ones.
+  3. If NTT is > ~150 ms, write an AVR-asm 32x32 Montgomery before anything else.
+  4. Build verify first (PC test against liboqs, byte-identical), then sign.
+  5. Same trick as 128f: compile the sketch's OWN .c files in the PC test.
+
+HARDWARE RESULTS - BENCH_NTT on real UNO R3 (2026-12-07)   [MEASURED]
+=====================================================================
+  montmul (32x32->32, mod q)   38.97 us each   (~620 cycles incl. loop)
+  forward NTT, 256 coeffs      45.95 ms
+  inverse NTT                  45.60 ms
+  Keccak-f[1600]               26.90 ms per permutation
+  free RAM with 1704 B of buffers: 116 B   (see RAM note below)
+
+WHAT CHANGED vs MY GUESSES
+  NTT: 46 ms, not 100-200 ms. Plain C is already good enough; hand asm
+       for the multiply is NOT the first thing to do.
+  Keccak: 26.9 ms, SLOWER than the 12-25 ms I assumed. It is now the
+       bottleneck: ~70% of verify time and ~80% of sign time.
+
+RE-PRICED (counts from above x measured constants)   [ESTIMATE from MEASURED]
+  VERIFY  20 NTT x 46 ms        =  0.92 s
+          4096 pointwise x 39us =  0.16 s
+          ~87 Keccak x 26.9 ms  =  2.34 s   (2.6 s if tr hashed from pk)
+          sum 3.4-3.7 s, +20-30% for unpack/sampling  => about 4-5 s
+  SIGN    ~8.5 A*y passes (4.25 attempts x 2):
+          NTT 7.8 s + pointwise 1.4 s + ~1360 Keccak x 26.9 ms = 36.6 s
+          sum ~46 s + overhead => about 50-60 s on average.
+          One attempt ~ 10.6 s, and the attempt count is random, so a
+          single signature can take ~12 s or several minutes.
+  Compare: SLH-DSA-128s verify 25 s, 128f sign 38 min.
+  => ML-DSA-44 is MUCH cheaper in time than SLH-DSA. Time is not the wall.
+
+BIGGEST LEVER NOW: Keccak speed
+  If an assembly Keccak-f[1600] reached ~5 ms/perm (published AVR work
+  reports numbers in that region [ASSUMED, not verified here]), verify
+  would drop to ~1.5-2 s and sign to ~15-20 s. Worth doing AFTER the
+  design works, not before.
+
+RAM NOTE (the wall is still RAM)
+  116 B free with 1704 B of globals means the Arduino core + Serial +
+  the stack in setup() already use ~228 B. About 130 B of that is the
+  HardwareSerial RX/TX buffers; writing to the UART registers directly
+  would give most of it back.
+  My paper design assumed ~300 B for stack+globals. The NTT and Keccak
+  call chains add real stack on top of the 228 B, so the true margin of
+  the packed-poly verify design is roughly ZERO (+-150 B), not 250 B.
+  VERDICT UPDATE
+    Time:   verify ~4-5 s, sign ~1 min  -> PRACTICAL
+    RAM:    verify ~at the limit        -> make-or-break, unproven
+  Next experiment should test RAM, not speed: build the verify row loop
+  (accumulator poly + half-poly scratch + Keccak) and read the stack
+  high-water mark, exactly like Phase2-K did (avr_stack_measurement).
+
+CORRECTION + RAM_PROBE BUILD (2026-12-07, before hardware run)
+==============================================================
+MISTAKE IN THE PAPER DESIGN ABOVE: it counted ONE Keccak state (200 B).
+Verify needs TWO alive at once:
+  ks  SHAKE128 matrix stream, one per (row,col), thrown away after use
+  hs  SHAKE256 running hash of mu||w1, must SURVIVE all 4 rows
+      (storing w1 instead = 4 x 192 = 768 B, worse)
+Fix applied: both states share ONE 48 B scratch (fips202.c copy), so the pair
+costs 448 B instead of 2 x 248 B.
+
+Real linked layout (IDE-identical build, avr-gcc 7.3.0, -flto) [MEASURED]
+  globals 1826 B = acc 768 + half 512 + ks 200 + hs 200 + sc 48 + csp 48
+                   + probe table 40 + Arduino timer 9
+  real design globals ~1786 B  ->  stack room ~262 B (222 B in the probe)
+  flash 8730 B (27%)
+  Dropping Serial for raw UART removed ALL HardwareSerial buffers: the Arduino
+  core now costs only 9 B of RAM (was ~228 B incl. Serial + stack in BENCH_NTT).
+
+PC-proved building blocks [MEASURED, pc_test.c, mutation-tested]
+  T1 half-NTT fed from 18-bit packed z in flash == plain full NTT (exact)
+  T2 streamed sample + multiply + packed accumulate == array reference
+  T3 packed (3 B/coef) inverse NTT: invNTT(NTT(x)) == 256*x
+  NOT yet proved: ExpandA / ExpandMask / SampleInBall match FIPS 204 byte for byte.
+
+Tool finding: PC gcc failed silently (cc1.exe exit 0xC0000139) because
+Anaconda's older libzstd/zlib1 DLLs sit EARLIER on PATH than MSYS2's. Works
+in the MSYS2 UCRT64 shell. Fix per-command: put /c/msys64/ucrt64/bin first.
+
+NEXT: run RAM_PROBE (RAM_PROBE/UPLOAD_NOTE.txt has my written prediction).
+
+HARDWARE RESULT - RAM_PROBE on real UNO R3 (2026-12-07)   [MEASURED]
+===================================================================
+  globals 1826 B, room above globals 222 B
+  chain      stack_peak  margin   ms
+  KECCAK         63        158     28
+  NTT 2xhf       78        143     61
+  MULACC         83        138     93
+  INVNTT         78        143     47
+  FULL ROW       86        135    946     (1 of 4 matrix rows of verify)
+  worst margin 135 B -> COMFORTABLE.  No reset, stable on repeat.
+
+PREDICTION VS REALITY
+  stack peak  predicted 100-150 B, measured 63-86 B   (better: LTO merged frames)
+  margin      predicted  70-120 B, measured 135 B     (better)
+  FULL ROW    predicted 900-1100 ms, measured 946 ms  (on target)
+  INVNTT      predicted ~75 ms,  measured 47 ms       (packing costs ~nothing:
+              packed 47 ms vs plain int32 45.6 ms in BENCH_NTT)
+
+WHAT THIS PROVES
+  The heaviest part of ML-DSA-44 verify - matrix row = flash-fed half NTT +
+  streamed SHAKE128 sampling + packed accumulate + packed inverse NTT, with
+  the second Keccak state live - RUNS on the UNO with 135 B of stack to spare.
+  In the real design (no 40 B probe table) the margin is ~175 B.
+  Time: 946 ms x 4 rows = 3.8 s for the matrix part.
+
+WHAT IT DOES NOT PROVE (still to build / measure)
+  - c*t1*2^13 by sparse shifted adds (39 x 256 per row; my estimate ~0.3-0.4 s
+    per row => +1.2-1.6 s total, NOT in the 946 ms)
+  - UseHint + w1 pack + incremental SHAKE256 absorb of w1 into hs
+  - SampleInBall, mu = H(tr||M), c~ compare, t1/pk unpack from flash
+  - that ExpandA / SampleInBall match FIPS 204 byte for byte
+  These are shallow (no deeper than the Keccak chain already measured), but
+  that is an argument, not a measurement.
+  ESTIMATE whole verify: ~5.5-6.5 s.   Sign is still unbuilt and riskier.
+
+VERDICT UPDATE
+  Verify: FEASIBLE on the RAM question (was "make-or-break"). Remaining risk is
+          correctness vs the standard, not memory.
+  Sign:   still possible-but-risky; needs the 3-pass design and ~1 min.

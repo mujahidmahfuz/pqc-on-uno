@@ -1,0 +1,22 @@
+WHAT TO UPLOAD
+---------------
+Open WP4_CKPT_TIMING.ino in the Arduino IDE with the UNO connected, and
+upload it. Open Serial Monitor at 9600 baud.
+
+WHAT THIS TESTS
+---------------
+WP3 measured how much memory ckpt_save/ckpt_load use, but never how long
+they actually TAKE on real hardware -- and WP4 (deciding WHEN it's worth
+taking a checkpoint) can't make that call without a real number. This
+sketch times 4 checkpoint saves in a row (covering both "first ever save"
+and "steady state, alternating between the two storage slots") plus one
+load, and counts how many SHA-3 permutation calls each one costs -- the
+same method WP1 used for the algorithm's own phases, so the numbers are
+directly comparable.
+
+WHAT TO CHECK / COPY BACK
+---------------
+Please copy back the entire Serial Monitor output. In particular:
+  - The "load ok=... m match=..." line should say PASS.
+  - All four ckpt_save timings, and the one ckpt_load timing.
+These numbers go straight into WP4's checkpoint-placement analysis.

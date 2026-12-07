@@ -1,0 +1,28 @@
+HARDWARE CHECK - noise measurement on the UNO (2026-12-06)
+===========================================================
+Only your board can answer this: the emulator has no physical noise.
+
+1. Upload NOISE_COLLECT/NOISE_COLLECT.ino
+2. Close Serial Monitor.
+3. Leave pin A0 UNCONNECTED. Then, in "claude work/randomness":
+       python collect.py COM3
+   (about 7 minutes; the watchdog source is the slow one)
+4. python analyze.py data/wdt.bin data/pin.bin data/temp.bin
+
+RESULT:
+
+(2026-12-06, real UNO) pin A0: most-common 3.14, compressed 1.51 of 8. POOR.
+temp sensor: only 3 different values, 0.22 of 8. USELESS.
+watchdog: raw bytes 7.21 (perfect reference 7.28), compressed 7.53 (8.02).
+Differences between neighbouring samples show the raw score is too high:
+  1st difference: most-common 5.98, compressed 6.37
+  2nd difference: most-common 5.19, compressed 6.38
+  the commonest step drifts during the run (170, 150, 110, 105, 130).
+So at most about 5.2 bits per sample, probably less. 20000 samples only.
+
+RESTART TEST (about 12 minutes, NOISE_COLLECT still uploaded):
+       python restart.py COM3
+RESULT:
+
+
+RESTART RESULT (2026-12-07, real UNO, 200 resets x 64 samples): worst position samples 7/200 (perfect ~5), differences 7/200 (perfect ~6), first sample 138 distinct (perfect ~139), identical runs 0. PASS for reset. NOT tested: full power-off.

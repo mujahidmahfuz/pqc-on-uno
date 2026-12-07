@@ -1,0 +1,43 @@
+WHAT TO UPLOAD
+---------------
+Open WP3_CKPT_DEMO.ino in the Arduino IDE with the UNO connected, upload
+it, then open Serial Monitor at 9600 baud.
+
+This test is DELIBERATELY split across an ACTUAL board reset -- it's the
+most faithful way to test "the device forgets its RAM but keeps its
+EEPROM, and can still resume correctly," since that's exactly what a real
+power interruption does.
+
+STEP 1: After uploading, copy back everything Serial Monitor prints
+("RUN 1: computing reference..." through "Now press the UNO's RESET
+button..."). Note the compiler's memory report too, in particular the
+"Global variables use ... leaving ... bytes for local variables" line --
+this design is intentionally tight (see WP3_FINDINGS.md for why), so
+that number matters.
+
+STEP 2: Press the UNO's physical RESET button (the small button on the
+board itself). Do NOT re-upload, do NOT close/reopen Serial Monitor in a
+way that re-uploads -- just the physical reset button, or if you prefer,
+unplug and replug the USB cable (that power-cycles it, which is an even
+more faithful test of the scenario this is meant to survive).
+
+STEP 3: Copy back everything that prints after the reset ("RUN 2: loading
+checkpoint, resuming..." through "Demo complete...").
+
+WHAT TO CHECK
+---------------
+  - Run 1 should print a reference K and confirm the checkpoint was saved.
+  - Run 2 should print "checkpoint load: FOUND, integrity verified" --
+    this only succeeds if the checkpoint's cryptographic integrity tag
+    verifies, so this line alone confirms the security mechanism works,
+    not just that some bytes survived in EEPROM.
+  - The final line to look for: ">>> K match (resume == reference): PASS".
+    That confirms the checkpoint-and-resume run produced the EXACT SAME
+    shared secret as the uninterrupted reference from Run 1 -- the core
+    claim of this whole Work Package, now proven across a real reset.
+
+If anything says FAIL, or the sketch crashes/resets in a loop instead of
+printing cleanly, please copy back whatever DID print -- this design is
+close to the chip's memory limit by design (see WP3_FINDINGS.md Section 3
+for the real numbers), so if it's going to fail, a stack overflow is the
+most likely reason, and knowing exactly where it got to matters.

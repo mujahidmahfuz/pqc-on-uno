@@ -1,0 +1,59 @@
+ML-DSA-44 - RAM_PROBE  (upload note)
+====================================
+QUESTION
+  Can ML-DSA-44 VERIFY's matrix-row loop live in the UNO's 2048 B of RAM?
+  BENCH_NTT answered "how fast". This answers "does it fit".
+
+WHAT THE SKETCH DOES
+  Holds the exact RAM layout planned for verify, then runs the real code from
+  mld.c and measures the stack high-water mark (paint + count). It does NOT
+  verify a signature. The maths is checked on the PC (pc_test.c: 3/3 PASS,
+  and the checks were proven able to fail by deliberately breaking the code).
+
+  Globals (all must stay in RAM for the whole verify):
+    acc   768  row accumulator, packed 3 B per coefficient
+    half  512  NTT scratch, ONE half polynomial
+    ks    200  SHAKE128 matrix-stream state
+    hs    200  SHAKE256 running hash of mu||w1   <- I FORGOT THIS in FEASIBILITY.txt
+    sc     48  shared Keccak scratch
+    csp    48  sparse challenge
+    ---------
+         1776  + 9 B Arduino timer + 40 B probe result table = 1826 B (measured, linked)
+  Stack room above the globals: 222 B (262 B without the probe's own table).
+
+UPLOAD
+  1. Arduino IDE: open  claude work\ML-DSA-44\RAM_PROBE\RAM_PROBE\RAM_PROBE.ino
+     (the sketch lives in the INNER RAM_PROBE folder; the outer one holds
+      pc_test.c and build_check.sh, which the IDE must not see)
+  2. Board: Arduino Uno. Upload.
+  3. Serial Monitor at 115200 baud. Wait ~3 s. The report repeats every 5 s.
+
+  Already checked on the PC with an IDE-identical build (core + -flto):
+    flash 8730 B (27%), globals 1826 B, no errors.
+
+MY PREDICTION - written BEFORE the run so it can be judged honestly
+  globals = 1826 B   room above globals = 222 B           (exact, from the linker)
+  stack_peak per chain : about 100-150 B   (static frames + returns + libgcc + timer ISR)
+  margin               : about 70-120 B    -> "TIGHT" or "COMFORTABLE"
+  ms:  KECCAK ~27   NTT 2xhf ~60-80   MULACC ~90   INVNTT ~75   FULL ROW ~900-1100
+  If FULL ROW is ~1 s, a whole verify (4 rows + hashing) is ~4.5 s.
+  I would be surprised by: margin < 30 B, or FULL ROW > 1.5 s.
+
+HOW TO READ THE RESULT
+  stack_peak = deepest stack use in that chain (bytes)
+  margin     = bytes of the 222 B room that were never touched
+  >=100 COMFORTABLE | 50-99 TIGHT | 1-49 TOO CLOSE | 0 OVERFLOW
+  If the board resets in a loop (banner repeating), tell me - it overflowed.
+
+PASTE THE OUTPUT BELOW THIS LINE
+------------------------------------------------------------------
+globals = 1826 B   room above globals = 222 B
+chain     stack_peak  margin  ms
+KECCAK    63        158     28
+NTT 2xhf  78        143     61
+MULACC    83        138     93
+INVNTT    78        143     47
+FULL ROW  86        135     946
+worst margin = 135 B  -> COMFORTABLE
+=== DONE ===
+(identical on the repeat print; no reset loop)

@@ -1,0 +1,24 @@
+HARDWARE CHECK - ML-KEM-512 decapsulation from the seed (2026-12-05)
+====================================================================
+So far tested ONLY in an emulator.
+
+Upload:  ML_KEM_512_Decaps/ML_KEM_512_Decaps.ino
+Serial Monitor: 9600
+After "keygen..." wait about 10 s (EEPROM is being written).
+
+Expect:
+  decaps...          K: 4F27E2DFF7D7114B3839C2BD2DB6CA9E1268C7EE5960D03C305763251BE67434   PASS
+  tampered decaps... K: 868FC3E6A36CA7BC97B676054D910E38800B3AF5A5FC1D0797BDA04B058BFFB8   PASS
+  Untouched RAM: about 30-70 B
+  ALL PASS
+
+Predicted decaps time (NOT measured): about 2.6 s, both lines nearly equal.
+A repeating banner or garbled text means stack overflow: please paste it.
+
+NOTE: overwrites EEPROM[0..831], about 2 writes per byte at every reset,
+so do not leave it resetting in a loop.
+
+RESULT:
+
+(2026-12-05, real UNO) ALL PASS. decaps 2565 ms valid, 2565 ms tampered,
+both K values exactly as expected, untouched RAM 65 B.

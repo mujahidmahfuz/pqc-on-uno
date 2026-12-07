@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "Post-Quantum Cryptography on the Arduino UNO R3 (2 KB RAM)"
+type: software
+authors:
+  - family-names: "[YOUR FAMILY NAME]"
+    given-names: "[YOUR GIVEN NAME]"
+version: "0.1.0"
+date-released: "2026-12-07"
+license: MIT
+repository-code: "https://github.com/[YOUR-GITHUB-USER]/pqc-on-uno"
+keywords:
+  - post-quantum cryptography
+  - ML-KEM
+  - ML-DSA
+  - SLH-DSA
+  - FN-DSA
+  - Arduino
+  - AVR
+  - embedded
+abstract: >-
+  An experimental study of running the NIST post-quantum standards (FIPS 203,
+  204, 205, 206) on an Arduino UNO R3 (ATmega328P, 2 KB RAM, 32 KB flash,
+  no FPU). Records, with hardware measurements, which algorithms fit, which do
+  not, and why. Research code; not for production use.

@@ -1,0 +1,71 @@
+# compile_keygen_1024.py — compile keygen_tool_1024.c for ML-KEM-1024
+#
+# Same setup as compile_keygen_768.py, but uses the kyber1024 ref sources
+# and -DKYBER_K=4. Uses standalone fips202.c from method1_kyber512_test.
+#
+# Usage:
+#   python compile_keygen_1024.py          # just compile
+#   python compile_keygen_1024.py --run    # compile + run (pipe to output.txt)
+
+import subprocess, os, sys
+
+HERE    = os.path.dirname(os.path.abspath(__file__))                   # claude work/ML-KEM-1024
+REPO    = os.path.dirname(os.path.dirname(HERE))                       # pqc-on-uno/
+KYBER   = os.path.join(os.environ.get("LIBOQS_DIR", os.path.join(os.path.dirname(REPO), "liboqs")), "src", "kem", "kyber", "pqcrystals-kyber_kyber1024_ref")
+METHOD1 = os.path.join(REPO, "ml-kem", "ml-kem-512", "phase1", "method1_kyber512_test")
+OUT     = os.path.join(HERE, "keygen_tool_1024.exe")
+GCC     = r"C:\msys64\ucrt64\bin\gcc.exe"
+
+env = os.environ.copy()
+env["PATH"] = r"C:\msys64\ucrt64\bin;C:\msys64\usr\bin;" + env.get("PATH", "")
+
+SOURCES = [
+    os.path.join(HERE,    "keygen_tool_1024.c"),
+    os.path.join(METHOD1, "fips202.c"),         # standalone SHA3
+    os.path.join(KYBER,   "ntt.c"),
+    os.path.join(KYBER,   "reduce.c"),
+    os.path.join(KYBER,   "poly.c"),
+    os.path.join(KYBER,   "polyvec.c"),
+    os.path.join(KYBER,   "cbd.c"),
+    os.path.join(KYBER,   "verify.c"),
+    os.path.join(KYBER,   "symmetric-shake.c"),
+    os.path.join(KYBER,   "indcpa.c"),
+]
+
+CMD = [GCC] + SOURCES + [
+    "-DKYBER_K=4",
+    "-I", KYBER,
+    "-I", METHOD1,   # provides fips202.h and randombytes.h
+    "-o", OUT,
+]
+
+def build():
+    missing = [s for s in SOURCES if not os.path.exists(s)]
+    if missing:
+        print("ERROR: Missing source files:")
+        for m in missing: print(f"  {m}")
+        sys.exit(1)
+    print("Compiling keygen_tool_1024...")
+    r = subprocess.run(CMD, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        print("FAILED:")
+        print(r.stderr)
+        sys.exit(1)
+    print(f"OK -> {OUT}")
+
+def run():
+    print("\nRunning keygen_tool_1024...", flush=True)
+    r = subprocess.run([OUT], env=env)
+    if r.returncode != 0:
+        print("RUN FAILED (exit code %d)" % r.returncode)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    build()
+    if "--run" in sys.argv:
+        run()
+    else:
+        print()
+        print("To generate test data:")
+        print("  python compile_keygen_1024.py --run > output.txt")
+        print("Then copy the arrays from output.txt into ML_KEM_1024/k1024_testdata.h")

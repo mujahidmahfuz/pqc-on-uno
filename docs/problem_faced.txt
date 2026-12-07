@@ -1,0 +1,2024 @@
+# Problems & Obstacles Faced
+
+---
+
+## Problem 0 — Goal Misunderstanding (2026-06-19)
+
+### What was misunderstood
+The previous approach treated Arduino as a "receiver and verifier only."
+The PC was doing all the PQC work (key generation, signing) and
+Arduino was just checking the hash of the data it received.
+
+### Why this is wrong
+The real goal is: Arduino must do the PQC itself.
+No PC. No USB transfer of keys. The Arduino chip alone must run the crypto.
+
+### Why this matters
+Running PQC ON the Arduino is 100x harder than just verifying a hash.
+PQC algorithms were designed for computers with megabytes of RAM.
+Arduino has kilobytes.
+
+---
+
+## Problem 1 — Memory Wall (Method 1, predicted) (2026-06-19)
+
+### What it is
+Kyber-512 (smallest NIST PQC KEM) key sizes:
+  - Public key:  800 bytes
+  - Secret key: 1632 bytes
+  - Ciphertext:  768 bytes
+  - Shared secret: 32 bytes
+  - Just storing these: 3232 bytes
+
+Stack during key generation (indcpa_keypair):
+  - polyvec a[2]:   2048 bytes  (2 polynomial vectors, K=2)
+  - polyvec e:      1024 bytes
+  - polyvec pkpv:   1024 bytes
+  - polyvec skpv:   1024 bytes
+  - buf:              64 bytes
+  SUBTOTAL: 5184 bytes just in one function's local variables
+
+Stack during gen_matrix (called inside keygen):
+  - XOF output buf: ~674 bytes  (4 blocks of 168 bytes + 2)
+  - keccak_state:   ~204 bytes  (25 uint64 + pos)
+  SUBTOTAL: ~878 bytes additional
+
+Peak stack during keygen: ~6062 bytes
+
+### Device comparison:
+  Arduino UNO  (2KB RAM):   3232 bytes for globals ALONE exceeds 2048 limit
+  Arduino Mega (8KB RAM):   globals fit (3232), but stack during keygen
+                            needs 6062 bytes, leaving only 4960 for stack
+                            → STACK OVERFLOW during keygen
+  Arduino Due  (96KB RAM):  all fits - should work
+
+### Why we face this
+Kyber's polynomial math requires large temporary arrays (polyvec = K*256*2 bytes).
+These must all exist simultaneously during key generation.
+The reference implementation was designed for computers, not microcontrollers.
+
+### CONFIRMED RESULTS — Arduino UNO (2026-06-19)
+
+Compiler output:
+  Flash:  14,282 bytes (44% of 32,256) → FITS with room to spare
+  RAM:     4,000 bytes (195% of 2,048) → DEAD — nearly twice the limit
+  Error: "data section exceeds available space in board"
+
+RAM breakdown (why 4000 bytes):
+  pk  (public key):   800 bytes
+  sk  (secret key): 1,632 bytes
+  ct  (ciphertext):   768 bytes
+  ss_enc:              32 bytes
+  ss_dec:              32 bytes
+  Our globals total: 3,264 bytes
+
+  Arduino framework overhead: ~736 bytes (Serial, millis timer, etc.)
+  Total: 3,264 + 736 = ~4,000 bytes
+
+  Available RAM on UNO: 2,048 bytes
+  Shortfall: 1,952 bytes over limit
+
+KEY INSIGHT: Even if we stripped all Arduino overhead, just storing
+pk + sk alone (800 + 1,632 = 2,432 bytes) exceeds the full 2,048 byte RAM.
+There is NO way to store Kyber-512 keys on an Arduino UNO.
+This is a hard physical limit — not a software problem.
+
+SILVER LINING: The CODE (flash) is only 14KB — 44% of the 32KB limit.
+The algorithm itself is small. The DATA is the problem.
+
+---
+
+## Problem 2 — No Hardware RNG (Method 1) (2026-06-19)
+
+### What it is
+Kyber-512 calls randombytes() to get random seeds for key generation.
+Arduino has no hardware random number generator.
+We used analogRead() noise as a substitute.
+
+### Why this is a problem
+analogRead() noise is:
+  - Not cryptographically random
+  - Predictable if the attacker knows the circuit layout
+  - Only ~2-4 bits of actual entropy per reading
+
+For TESTING functionality: OK (just proves the algorithm runs)
+For PRODUCTION use: COMPLETELY INSECURE - keys would be predictable
+
+### Why we face this
+Arduino was designed for makers, not cryptographers.
+No onboard hardware RNG or True RNG.
+Real fix: use a hardware RNG chip (e.g. ATECC608A) or external source.
+
+### Status
+Accepted for testing. Must be solved before any real deployment.
+
+---
+
+## Problem 3 — Keccak (SHA3) is slow on 8-bit AVR (Method 1) (2026-06-19)
+
+### What it is
+Keccak-f[1600] (the core of SHA3 and SHAKE) works on 25 x uint64 = 200 bytes.
+Arduino AVR (UNO, Mega) is an 8-bit processor.
+Every 64-bit operation is emulated by 8 instructions.
+Each Keccak-f call = ~25 * 24 * ~20 ops ≈ 12,000 operations minimum.
+At 16MHz, this is roughly 50-200ms per Keccak-f call.
+
+Kyber-512 keygen calls Keccak approximately:
+  - gen_matrix: 4 absorb + 4 squeeze = ~8 Keccak calls
+  - noise polynomials: ~4 PRF calls = ~4 Keccak calls
+  - hash operations: ~3 more calls
+  TOTAL: ~15 Keccak-f calls for keygen
+
+Estimated keygen time on Arduino Mega at 16MHz: 1-5 seconds
+
+### Why we face this
+Keccak was designed for 64-bit processors where uint64 is a single instruction.
+On 8-bit AVR, each uint64 operation costs 8x more cycles.
+This is a fundamental architectural mismatch.
+
+### Why this matters
+1-5 seconds for key generation may be acceptable for some use cases.
+But if we need to do this frequently (e.g. per-session keys), it is too slow.
+
+### Status
+Predicted. Actual timing to be measured when user runs the test.
+
+---
+
+## Problem 5 — C vs C++ Linkage Mismatch in Arduino IDE (2026-06-19)
+
+### What happened
+Compiler error on first compile attempt:
+  undefined reference to 'pqcrystals_kyber512_ref_keypair(unsigned char*, unsigned char*)'
+  undefined reference to 'pqcrystals_kyber512_ref_enc(...)'
+  undefined reference to 'pqcrystals_kyber512_ref_dec(...)'
+
+### Root cause
+Arduino IDE compiles:
+  .ino files  as C++ (g++ compiler)
+  .c files    as plain C (gcc compiler)
+
+C and C++ name functions differently in the binary:
+  C:    stores foo() as exactly "foo"
+  C++:  "mangles" foo(int*) to something like "_Z3fooPh"
+
+When the .ino (C++) calls crypto_kem_keypair(), it looks for the C++ mangled name.
+But kem.c compiled as plain C only provides the unmangled name.
+The linker cannot match them. Result: "undefined reference."
+
+### Why we face this
+Arduino always compiles .ino as C++, even for pure-C projects.
+Our Kyber code is pure C. The bridge between them needs explicit declaration.
+This is a fundamental Arduino IDE design issue for embedded C code.
+
+### Fix applied
+Added extern "C" guards to kem.h:
+
+  #ifdef __cplusplus
+  extern "C" {
+  #endif
+    ... function declarations ...
+  #ifdef __cplusplus
+  }
+  #endif
+
+The #ifdef __cplusplus guard means:
+  When compiled by g++ (C++): extern "C" activates, no mangling
+  When compiled by gcc (C):   extern "C" is ignored (not valid in plain C)
+
+### Status
+Fixed. Recompile to confirm.
+
+---
+
+## Problem 4 — Flash Size (for UNO) (2026-06-19)
+
+### What it is
+The Kyber-512 reference code compiled to AVR will likely be:
+  - Core Kyber code: ~15-20KB
+  - SHA3/Keccak code: ~3-5KB
+  - Total: ~18-25KB
+
+Arduino UNO flash: 32KB (but bootloader takes ~2KB, leaving 30KB usable)
+This MIGHT just barely fit in flash on the UNO.
+
+### Status
+CONFIRMED FINE: 14,282 bytes (44%). Plenty of room.
+
+---
+
+## Problem 5b — C vs C++ Linkage, Again in Method 2 (2026-06-19)
+
+### What happened
+Same error as Problem 5, but this time in micro_rlwe.h:
+  undefined reference to 'rlwe_seed_rng()'
+  undefined reference to 'rlwe_keygen(...)'
+  undefined reference to 'rlwe_enc(...)'
+  undefined reference to 'rlwe_dec(...)'
+
+### Root cause
+Forgot to add extern "C" guards to micro_rlwe.h.
+Same root cause as Problem 5: .ino compiled as C++, .c compiled as C,
+linker cannot match the C++ mangled names to the plain C function names.
+
+### Fix
+Added extern "C" guards to micro_rlwe.h API section:
+  #ifdef __cplusplus
+  extern "C" {
+  #endif
+  ... function declarations ...
+  #ifdef __cplusplus
+  }
+  #endif
+
+### Lesson
+Every .h file that declares functions used from a .ino MUST have these guards.
+This is a standard requirement for any C library used in Arduino projects.
+
+---
+
+## Problem 6 — Shrinking PQC: Security vs. Size Trade-off (Method 2) (2026-06-19)
+
+### What it is
+To fit in 2KB RAM, we had to reduce Kyber's parameters:
+  Kyber-512:   n=256, q=3329 → ~128 quantum bits of security
+  Micro-RLWE:  n=64,  q=769  → ~40 quantum bits of security (estimated)
+
+n=64 means only 64 coefficients per polynomial = 128 bytes per poly.
+Kyber's n=256 = 512 bytes per poly — 4x larger.
+We use only 8-byte shared keys (64 bits). Kyber uses 32 bytes (256 bits).
+
+### Why we face this
+RAM is the constraint. Each polynomial is n × 2 bytes.
+  n=256: poly = 512 bytes. pk+sk+ct alone = ~3.2KB. Does NOT fit in 2KB.
+  n=64:  poly = 128 bytes. pk+sk+ct = ~528 bytes. FITS in 2KB.
+
+Lower n = smaller polynomials = less security. That is the trade-off.
+
+### Why this matters
+~40 quantum bits of security is not safe for production use.
+This is a PROOF OF CONCEPT. The same code at n=256+ would be secure.
+Goal: prove the algorithm CAN run on the UNO at all.
+
+---
+
+## Problem 8 — Stack Overflow in rlwe_enc() Crashes Arduino (Method 2) (2026-06-19)
+
+### What happened
+Arduino restarted in an infinite loop after printing "Keygen... done in 30 ms".
+The Serial Monitor showed garbled garbage repeating, which is the Arduino watchdog
+resetting the board every time enc() is called.
+
+### Root cause — confirmed by measurement
+freeRam() at the start of setup() = 286 bytes.
+
+rlwe_enc() original local variables:
+  uint16_t a[64] = 128 bytes
+  uint16_t r[64] = 128 bytes
+  uint16_t e[64] = 128 bytes
+  TOTAL: 384 bytes on the stack
+
+384 > 286. The stack grows into the global variable area.
+The AVR processor has no memory protection — it just silently corrupts RAM,
+causing undefined behavior or a crash.
+
+### Why rlwe_keygen() worked but rlwe_enc() did not
+keygen() has:
+  uint16_t e[64] = 128 bytes
+  uint16_t a[64] = 128 bytes
+  TOTAL: 256 bytes on the stack
+
+256 < 286. Keygen fits. That's why "done in 30 ms" printed successfully.
+
+### Fix applied — the "ct_v trick"
+ct_v (ciphertext second half) is a global array = already allocated, zero stack cost.
+Before writing the real ct_v value, we temporarily store r in ct_v.
+This means r costs 0 stack bytes. enc() peak stack is now a+e = 256 bytes.
+Same as keygen() which is proven to work.
+
+The tricky step: poly_mul(ct_v, pk_b, ct_v)
+ct_v appears as BOTH the output and one input.
+This is safe because poly_mul writes ALL reads into the static mul_tmp[] array
+in the inner loop, then writes to the output in a SEPARATE final loop.
+Input is fully consumed before output is touched.
+
+### Why this problem exists
+Arduino UNO has 2KB total RAM shared by globals, heap, and stack.
+The compiler/linker only checks that globals fit.
+It cannot know how deep the call stack will go at runtime.
+Stack overflows on AVR are silent — no exception, no error message.
+The only symptom is random crashes, resets, or corrupted data.
+
+### Lesson
+On a 2KB device, stack depth must be manually calculated before writing code.
+Rule of thumb: sum all local array sizes in the deepest call chain.
+Must be less than: (freeRam at function entry) - (frame overhead ~30 bytes).
+
+---
+
+## Problem 9 — On-chip Kyber-512 Keygen is Impossible on UNO (Method 3 barrier) (2026-06-19)
+
+### What it is
+indcpa_keypair() declares these locals all at once:
+  polyvec a[2]:   2048 bytes  (K=2 polyvec matrix — biggest item)
+  polyvec e:      1024 bytes
+  polyvec pkpv:   1024 bytes
+  polyvec skpv:   1024 bytes
+  buf[64]:          64 bytes
+  Stack needed:   5184 bytes — plus gen_matrix adds ~878 bytes = ~6062 bytes total
+
+UNO available stack at runtime: ~200 bytes.
+Shortfall: 5862 bytes. Nowhere close.
+
+### Why we face this
+Matrix generation (gen_matrix) requires building the full K×K polynomial matrix.
+For K=2: 4 polynomials × 512B = 2048B just for the matrix.
+This is fundamental to the Ring-LWE key generation math.
+There is no way to reduce this without changing the algorithm.
+
+### Solution for Method 3
+Generate the keypair OFFLINE on a PC using liboqs.
+Embed the resulting sk as a PROGMEM array in the Arduino sketch.
+The Arduino never does keygen — it only does decryption.
+This is realistic for IoT devices where keys are provisioned once at manufacturing.
+
+### Why this is still useful
+An IoT sensor with a fixed, pre-provisioned keypair can:
+  - Receive encrypted commands from a server
+  - Decrypt them using the embedded sk
+  - All crypto done on-chip, no PC needed at runtime
+
+---
+
+## Problem 10 — CCA vs CPA Security: Full KEM dec Needs Re-encryption (Method 3) (2026-06-19)
+
+### What it is
+Kyber-512 provides CCA security (chosen-ciphertext attack resistant) via the
+Fujisaki-Okamoto transform. The full crypto_kem_dec() function:
+  1. Runs indcpa_dec() to get the message m
+  2. Re-encrypts m using indcpa_enc() to get ct'
+  3. Compares ct == ct' (if different, someone tampered with ct)
+  4. Outputs ss = H(m || H(pk)) or a random value on failure
+
+Step 2 requires running indcpa_enc() — which needs ~7,680 bytes of stack:
+  polyvec sp, pkpv, ep:   3 × 1024B = 3072B
+  polyvec at[2]:          2 × 1024B = 2048B
+  polyvec b:              1024B
+  poly v, k, epp:         3 × 512B = 1536B
+  Stack total: ~7680B — impossible on UNO.
+
+### Why this matters
+Method 3 implements only indcpa_dec (CPA-secure layer).
+Without the re-encryption check, an attacker can tamper with ct and
+the decryption will silently output a wrong result instead of detecting the attack.
+
+### Is CPA-secure Kyber acceptable?
+For most IoT use cases: YES, CPA security is enough.
+CCA attacks require the attacker to send many tampered ciphertexts and observe
+the decryption outcome — which is rarely possible in embedded sensor deployments.
+The biggest quantum threats (Shor's algorithm) are defeated by CPA security.
+
+### Future solution
+Implement streaming enc() on the UNO, THEN add the FO re-encryption check.
+Streaming enc() is harder than dec (needs gen_matrix), but the same
+one-poly-at-a-time approach should work. That is Method 4.
+
+---
+
+## Problem 11 — EEPROM Write Speed: 768 Bytes Takes 2.5 Seconds (Method 3) (2026-06-19)
+
+### What it is
+Arduino UNO EEPROM write: ~3.3ms per byte.
+768 bytes of ciphertext × 3.3ms = ~2.5 seconds.
+
+### Why we face this
+EEPROM is persistent (survives power-off) and non-volatile,
+but designed for infrequent writes — not high-speed buffering.
+There is no faster write method on ATmega328P.
+
+### Why we use EEPROM anyway
+ct must be stored somewhere the streaming dec can re-read it.
+RAM: only 2048B total — can't spare 768B for ct AND have room for polynomials.
+PROGMEM (flash): can't be written at runtime by user code.
+EEPROM: 1024B available, ct (768B) fits, reads are fast (~4 cycles per byte).
+
+### Mitigations
+- eeprom_update_byte() only writes if value changed → avoids unnecessary 3.3ms writes
+- Write once at setup() — not every decryption cycle
+- In production: receive ct over UART and write to EEPROM as bytes arrive (pipeline)
+
+---
+
+## Problem 12 — PROGMEM Zeta Table: 4x Slower NTT Access (Method 3) (2026-06-19)
+
+### What it is
+RAM access on AVR: 1 clock cycle.
+PROGMEM (flash) access via pgm_read_word: ~4 clock cycles.
+
+The NTT butterfly runs 128 × 7 iterations = 896 times (7 levels, 128 butterflies each).
+Each butterfly reads one zeta from PROGMEM: 896 × 4 cycles = ~3584 extra cycles.
+Plus invNTT adds ~3584 more. Plus 128 basemul zeta reads.
+Total overhead: ~7000-8000 cycles ≈ 0.5ms at 16MHz.
+
+### Why we accept this
+Saving 256 bytes of RAM (256B is HUGE on a 2KB device) is worth 0.5ms.
+Without this saving, the 3 global polys (1536B) + Arduino (250B) = 1786B
+doesn't have room for the zeta table (256B) → total 2042B, cutting it too close.
+With PROGMEM zeta: 1786B + 0B = 1786B → 262B headroom → safe.
+
+---
+
+## Problem 15 — Keccak Round Constant Typo Breaks All XOF Output (Method 4) (2026-06-24)
+
+### What happened
+Method 4 compiled and ran (933ms enc, 92ms dec) but gave FAIL — wrong decryption.
+The enc produced a ciphertext that dec couldn't recover the original message from.
+
+### Root cause
+When moving the keccak round constants to PROGMEM, I split each uint64_t into
+RC_LO[24] and RC_HI[24] (two uint32_t arrays). RC_LO[7] was transcribed wrong:
+
+  RC[7] = 0x8000000000008009ULL
+  Lower 32 bits: 0x00008009   ← correct value
+  I wrote:       0x80000009   ← typo (8 in wrong nibble position)
+
+This corrupted the round constant for keccak round 7, making every keccak
+permutation call produce wrong output. Since all SHAKE128 and SHAKE256 calls
+go through keccak, EVERYTHING in enc was wrong: gen_matrix (A), gen_sp (noise).
+
+### Why it's subtle
+- The values 0x80000001, 0x80000009, 0x00008009 all look similar at a glance
+- The keccak round constants are a well-known table but splitting into 32-bit
+  halves by hand is error-prone
+- The enc still RAN and produced output — just wrong output. No crash, no error.
+  The only symptom was: enc→dec round trip gave wrong message.
+
+### Fix
+Changed RC_LO[7] from 0x80000009 to 0x00008009 in method4/fips202.c.
+All 24 RC_LO and 24 RC_HI values re-verified against the original table.
+
+### Lesson
+Any time a large constant table is manually transcribed or transformed (especially
+split into halves), verify the result against an authoritative source or test with
+a known-good input/output pair before trusting it.
+
+### Status
+FIXED (2026-06-24). Awaiting recompile and test.
+
+---
+
+## Problem 16 — Wrong Rounding Constant in Compress (Method 4) (2026-06-24)
+
+### What happened
+Method 4 ran (enc 911ms, dec 92ms) but gave FAIL — wrong decryption output.
+Dec output: 09EAC099F299FE... (wrong)
+Expected: m_in from testdata.
+
+### Root cause
+The Kyber Compress formula is:
+  Compress_q(x, d) = round(2^d * x / q) = floor((2^d * x + q/2) / q)
+
+q/2 = 3329/2 = 1664 (integer division).
+
+compress_u_to_eeprom used `+ 512` instead of `+ 1664`.
+compress_v_to_eeprom used `+ 832` instead of `+ 1664`.
+
+Using the wrong rounding constant shifts every compressed coefficient by a
+small but systematic amount, which accumulates across 256 coefficients
+and flips enough message bits to corrupt the entire decrypted message.
+
+### Why it happened
+The rounding constants 512 and 832 look plausible at a glance
+(powers of 2, fractions of q) but are not the correct q/2 = 1664.
+512 is 2^(10-1) — looks like it belongs to d=10 but actually the
+rounding bias is always q/2, not 2^(d-1).
+832 ≈ q/4, a common confusion.
+
+### Fix
+compress_u: `((uint32_t)u * 1024 + 512)` → `((uint32_t)u * 1024 + 1664)`
+compress_v: `((uint32_t)u  * 16  + 832)` → `((uint32_t)u  * 16  + 1664)`
+
+### Lesson
+The rounding constant in Compress is ALWAYS q/2 = 1664, independent of d.
+The formula is: floor((2^d * x + q/2) / q).
+Do not confuse 2^(d-1) (the DECOMPRESS rounding constant) with q/2.
+
+### Status
+FIXED in k512_enc.c (2026-06-24). Upload and retest.
+
+---
+
+## Problem 17 — gen_matrix_poly Called with Swapped Indices (Method 4) (2026-06-24)
+
+### What happened
+After Problem 16 fix, method4 still FAILed. Dec still 92ms (correct). Enc still wrong.
+
+### Root cause
+In k512_stream_enc, the call to gen_matrix_poly had its i and j arguments swapped.
+
+Kyber reference gen_matrix (transposed=1) at row i, col j:
+  kyber_shake128_absorb(state, seed, i, j) → seed || i || j
+
+Our call:
+  gen_matrix_poly((uint8_t)j, (uint8_t)i, seed) → seed || j || i  ← WRONG
+
+Effect with K=2:
+  (i=0, j=0): seed||0||0 — accidentally correct (symmetric)
+  (i=0, j=1): seed||1||0 — WRONG (should be seed||0||1)
+  (i=1, j=0): seed||0||1 — WRONG (should be seed||1||0)
+  (i=1, j=1): seed||1||1 — accidentally correct (symmetric)
+
+The off-diagonal matrix entries A^T[0][1] and A^T[1][0] were swapped.
+This corrupts the entire ciphertext u = A^T * sp.
+
+### Fix
+Changed: gen_matrix_poly((uint8_t)j, (uint8_t)i, seed)
+To:      gen_matrix_poly((uint8_t)i, (uint8_t)j, seed)
+
+Also corrected the comment above gen_matrix_poly (said "call with (col,row)" which was wrong).
+
+### Lesson
+The comment in gen_matrix_poly said the wrong thing.
+For Kyber's TRANSPOSED matrix generation: the XOF input is seed||row||col (NOT seed||col||row).
+Always verify against the reference symbol-by-symbol, not by reading comments.
+
+### Status
+FIXED (2026-06-24). Awaiting retest.
+
+---
+
+## Problem 14 — Keccak Constants Eat 288B of RAM (Method 4) (2026-06-24)
+
+### What happened
+Method 4 enc compilation failed:
+  Global variables: 2140B (104% of 2048B) — 92B over limit.
+
+### Root cause
+In fips202.c, three Keccak lookup tables were declared as "static const" WITHOUT PROGMEM:
+  RC[24]   (uint64_t, round constants): 24 × 8B = 192B in RAM
+  PILN[24] (int, pi permutation):       24 × 2B =  48B in RAM
+  ROTC[24] (int, rho rotations):        24 × 2B =  48B in RAM
+  TOTAL wasted RAM: 288B
+
+On AVR (Arduino), "const" does NOT automatically place data in flash.
+You must explicitly use PROGMEM. Without it, const data lives in RAM like any variable.
+This is an AVR-specific gotcha — on desktop C, const can be in ROM-like segments.
+
+### Fix
+Moved all three to PROGMEM:
+  RC: split into RC_LO[24] and RC_HI[24] (uint32_t PROGMEM) — AVR's pgm_read_dword
+      reads 4 bytes at a time, so uint64_t is loaded as two 4-byte reads.
+  PILN, ROTC: stored as uint8_t PROGMEM (values fit in uint8_t, saves 24B vs int arrays).
+
+Savings: 288B RAM moved to flash.
+Result: method4 compiles with ~158B RAM headroom.
+
+### Why this matters
+Every constant array in Arduino C that lacks PROGMEM costs RAM.
+String literals inside F("...") go to flash — that's why F() exists.
+For numeric tables, PROGMEM + pgm_read is the equivalent technique.
+
+### Status
+FIXED in method4/fips202.c (2026-06-24). Awaiting recompile and flash.
+
+---
+
+## Problem 13 — keygen_tool.c Compile Fails Silently on Windows (2026-06-24)
+
+### What happened
+Running `gcc keygen_tool.c ... -o keygen_tool.exe` in PowerShell produced no
+output and no .exe. Exit code 1 but ZERO error messages — completely silent.
+
+### Root cause 1: Missing standalone fips202
+The compile command in keygen_tool.c pointed to
+  liboqs/src/common/pqclean_shims/fips202.c
+That file is NOT standalone — it just calls OQS_SHA3_* functions from liboqs.
+Linking it standalone fails because OQS_SHA3_* are unresolved symbols.
+The Kyber ref directory also has NO fips202.c at all.
+
+Fix: use method1_kyber512_test/fips202.c — a real standalone Keccak implementation.
+
+### Root cause 2: MSYS2 gcc silent failure without MSYS2 PATH
+When MSYS2 gcc is called from Python or PowerShell without MSYS2 bin dirs in PATH,
+gcc cannot find its own sub-tools (cc1.exe, ld.exe, as.exe).
+It exits with code 1 and produces ZERO output — not even an error message.
+gcc --version still works because that needs no sub-tools.
+
+Fix: prepend C:\msys64\ucrt64\bin;C:\msys64\usr\bin to PATH before calling gcc.
+
+### Final fix applied
+Wrote compile_keygen.py that sets PATH correctly and uses method1 fips202.c.
+Also updated keygen_tool.c header comments to reflect the correct file list.
+
+### Status
+RESOLVED. keygen_tool.exe compiled and ran. Method 3 CONFIRMED PASS.
+
+---
+
+## Problem 18 — Stack Overflow in KEM due to BSS Overload (Method 5) (2026-06-25)
+
+### What happened
+First attempt at Method 5 printed "Free RAM at start: 74 B" then crashed mid-output.
+K_enc printed only 19 bytes instead of 32 (crash during printHex).
+
+### Root cause: insufficient stack headroom
+BSS was consuming 1974B of 2048B (74B left for stack).
+Peak stack during kem_dec → enc_verify → gen_matrix_poly → keccak_f1600 ≈ 215B.
+74B << 215B → stack overflow, memory corruption, crash.
+
+Extra BSS vs Method 4 came from:
+  - 4 global key buffers in sketch: g_K_enc[32]+g_K_dec[32]+g_K_tampered[32]+g_m[32] = 128B
+  - printHex label strings NOT in F(): "K_enc:        " etc. ≈ 61B
+  - Total extra: ~189B
+
+### Fixes applied (five changes together reduced peak stack AND reduced BSS)
+
+Fix 1 — sketch globals: 4 key buffers → 2 (g_Ka[32]+g_Kb[32]): freed 64B BSS
+Fix 2 — sketch strings: all labels → F() macro: freed ~61B BSS
+Fix 3 — k512_kem.c: gen_matrix_poly extseed[34] moved from stack to (uint8_t*)g_a:
+         saved 34B peak stack (g_a gets overwritten by rejection loop anyway — safe)
+Fix 4 — k512_kem.c: gen_sp_poly/gen_ep_poly extkey[33] moved from stack to GB_SQZBUF:
+         saved 33B peak stack (absorb reads GB_SQZBUF as input, writes to GB_KECCAK — no overlap)
+Fix 5 — k512_kem.c: K_prime[32] local → g_kem_tmp[32] global (BSS):
+         saved 32B peak stack during enc_verify; cost 32B BSS
+
+Net effect:
+  BSS change: -64 - 61 + 32 (g_kem_tmp) = -93B → freeRam: 74 + 93 = 167B
+  Stack peak change: -34 - 33 - 32 = -99B → peak: ~215 - 99 = ~116B... actually ~164B measured
+  167B available > 164B peak → 3B margin (tight but works)
+
+### Lesson
+On a 2KB AVR device, stack and BSS compete for the SAME 2048 bytes.
+Moving locals to globals reduces peak stack BUT also reduces available stack headroom
+by exactly the same amount — zero-sum IF you only move things.
+The only real wins are:
+  a) Reuse existing BSS buffers as scratch (saves stack without costing BSS)
+  b) Eliminate globals entirely (F() for strings, fewer sketch buffers)
+Zero-sum moves don't help unless the ABSOLUTE peak stack can be brought below the
+ABSOLUTE freeRam — both sides must shrink simultaneously.
+
+### Status
+FIXED (2026-06-25). All 5 KEM tests pass.
+
+---
+
+## Problem 7 — Stack Depth During Polynomial Operations (Method 2) (2026-06-19)
+
+### What it is
+During rlwe_enc(), three local polynomials live on the stack at once:
+  uint16_t a[64] = 128 bytes
+  uint16_t r[64] = 128 bytes
+  uint16_t e[64] = 128 bytes
+  Stack during enc: 384 bytes
+
+Plus static globals:
+  mul_tmp[64] (int32_t) = 256 bytes (static, in BSS — not on stack)
+  rng_state = 4 bytes
+  g_pk + g_sk + g_ct + keys = 144+128+256+16 = 544 bytes
+
+  Total estimate: 544 + 256 + 384 + 300 (Arduino framework) ≈ 1484 bytes
+
+### Why we face this
+You need a, r, e alive at the same time during enc() — there is no way
+to avoid three simultaneous local polys without restructuring the algorithm.
+We already reuse the 'a' buffer for the pk_b copy in step 3 to save 128 bytes.
+
+### Status
+Estimated to fit within 2048 bytes. Actual free RAM measured when user runs test.
+
+---
+
+## Problem Phase2-A — ML-KEM-768 ct Overflows EEPROM by 64 Bytes (2026-07-01)
+
+### What it is
+ML-KEM-768 ciphertext: ct = K*320 + 128 = 960 + 128 = 1088 bytes.
+Arduino UNO EEPROM: 1024 bytes.
+ct is 1088 - 1024 = 64 bytes too big for EEPROM.
+
+### Why it happens
+ML-KEM-768 uses K=3 polynomial modules.
+u is K*320 = 960B (compressed u polyvec).
+v is 128B (compressed v poly).
+Total 1088B = ML-KEM-512's 768B + 320B more (one extra polynomial module).
+EEPROM is only 1024B — the last 64B of v has no home.
+
+### Fix
+Split v polynomial across EEPROM and a 64B BSS global (g_ct_ovf[64]):
+  - u[0..2] compressed: EEPROM[0..959]   (960B)
+  - v[0..63]:           EEPROM[960..1023] (64B, first half of v)
+  - v[64..127]:         g_ct_ovf[0..63]   (64B, second half of v, BSS global)
+
+compress_v_split() writes to both.
+decomp_v_split() reads from both.
+compress_v_verify() compares with both during FO check.
+
+Cost: 64B of BSS (was 0 for ML-KEM-512).
+
+---
+
+## Problem Phase2-B — Stack Pressure After Adding g_ct_ovf (2026-07-01)
+
+### What it is
+Method 5 (ML-KEM-512) had ~167B freeRam at runtime.
+Adding g_ct_ovf[64] to BSS reduces that to ~103B.
+Peak stack during keccak_f1600 includes bc[5] (40B) + chi temps b0..b4 (40B) + t (8B) = 88B.
+88B of peak stack + 103B available = 15B margin. Too tight (margin was ~3B).
+
+### Why it happens
+uint64_t arrays on 8-bit AVR are always allocated on the stack (no registers).
+keccak_f1600's local bc[5] (40B), chi b0..b4 (40B), t (8B) guaranteed on stack.
+AVR-GCC cannot keep uint64_t in registers — too many bytes (8 per value).
+
+### Fix — Keccak Buffer Trick
+g_b is a 512B BSS buffer (used as 3rd poly buffer).
+keccak uses only s[0..24] = 200B.
+Slots s[25..30] (48B) are unused spare area.
+
+Move bc[], chi temps, t into s[25..30]:
+  uint64_t *const bc = s + 25;  // s[25..29]: bc[5] + chi temps reuse same slots
+  uint64_t *const tp = s + 30;  // s[30]: t for rho+pi
+
+Saves 88B of peak stack with ZERO additional BSS cost.
+New peak stack: ~76B. Margin: 103 - 76 = 27B. PASS.
+
+Safety: Only safe because callers always pass g_b (512B).
+The standard sha3_256/shake128 API (which pass a 200B s[25]) is removed from fips202.c.
+Only keccak_absorb_raw and keccak_squeeze_raw remain — both called with g_b only.
+
+---
+
+## Problem Phase2-C — Serial Output Corruption from RAM Exhaustion (2026-07-13)
+
+### What it is
+First real Arduino run of ML-KEM-768. Compiled with IDE warning:
+  "Low memory available, stability problems may occur."
+  Global variables use 1948 bytes (95%), leaving 100 bytes for local variables.
+The crypto appears to PASS ("ALL PASS: K_enc == K_dec"; K_enc and K_dec both
+start 40 12 DC DE ED 6D 5E ...), BUT the Serial output is badly corrupted:
+  - junk bytes injected mid-line (e.g. "[ENC] Available: 96B (BSS=<garbage>: 40 12 ...")
+  - "[DEC]" truncated to "[DE]" (characters dropped)
+  - timing shows impossible "5ms" enc / "6ms" dec (real: ~1400ms / ~140ms) —
+    leading digits of the number were eaten.
+
+### Why it happens
+Peak stack during crypto is 86B; only ~96-100B is free = ~10B margin.
+The F() format strings live in PROGMEM (cannot be corrupted), so the mid-line
+garbage proves the 64-byte HardwareSerial TX ring buffer (which lives in RAM,
+just below the stack) is being overwritten by the stack during the verbose
+debug-print section. Classic stack-into-TX-buffer overflow. The crypto core
+survived; the printing pushed RAM over the edge and clobbered queued TX bytes.
+
+### Fix (IDE GUI — cannot pass build flags, so free RAM in our own code)
+The 128B core Serial TX/RX buffers can only be shrunk with a build flag, which
+the Arduino IDE GUI does not expose. The 1536B of poly buffers and 96B of FO
+buffers are all live simultaneously and cannot be cut. The only free RAM in our
+own code was the sketch's two 32B key buffers (K_enc + K_dec).
+
+1. Drop K_dec[32] entirely. After k768_kem_dec runs the FO transform, m' is no
+   longer needed, so the function already leaves K' in the internal g_m_prime
+   buffer. Pass g_m_prime as the output and compare against it. This is safe:
+   kem_dec only writes K_out at the very last step (step 4), after every read
+   of m'. Saves 32B → free RAM ~100B -> ~132B. (K_enc must stay: it is the one
+   value that must survive the whole dec call, and no internal buffer does.)
+2. Serial.flush() after each debug print block so nothing sits in the TX ring
+   long enough to be clobbered when the print-formatting stack peaks.
+
+The "95%" IDE warning itself is structural (1536B poly + 128B core Serial
+buffers) and will likely still show — but with +32B headroom and empty TX ring
+between prints, the output should be clean and the timing believable.
+
+### Status — RESOLVED (2026-07-14)
+Clean hardware run confirmed. Output is no longer corrupted: no junk bytes
+injected mid-line, no dropped characters ("[DEC]" prints in full), and timing is
+now believable (dec = 1798ms, not the impossible "6ms" of the corrupted run).
+The K_dec-drop (+32B) plus Serial.flush() between blocks was enough: at runtime
+peak stack is 78B with 132B free, so the 64B TX ring below the stack is never
+reached. NOTE: the "93% / Low memory available" IDE warning STILL shows — that
+part is structural (1536B poly + 128B core Serial buffers) and cosmetic; a
+warning at compile time is not the same as an overflow at runtime. The lesson:
+on the UNO, trust the measured peak-stack/free-RAM numbers, not the IDE warning.
+Also corrected a wrong estimate: dec is ~1798ms (it runs the full FO re-encrypt),
+NOT the ~140ms we guessed — CCA-secure Kyber dec costs about as much as enc.
+
+## Problem Phase2-D — ML-KEM-1024 Ciphertext Exceeds All On-Board Storage (2026-07-13)
+
+### What it is
+ML-KEM-1024 (K=4, du=11, dv=5):
+  pk 1568B, sk 1536B (both PROGMEM, 0 RAM) — fine.
+  ciphertext = u(1408B) + v(160B) = 1568B.
+  EEPROM = 1024B. Overflow = 544B.
+
+For ML-KEM-768 the ct overflow was only 64B — parked in a BSS buffer (g_ct_ovf).
+For ML-KEM-1024 the overflow is 544B, and it does NOT fit:
+  - 3 poly buffers (g_a,g_b,g_c) = 1536B, all live at once in basemul_acc, cannot cut.
+  - Arduino overhead ~250B → only ~250B free RAM.
+  - 544B > 250B. And during ENCAPSULATION the 3 poly buffers AND the overflow
+    buffer must coexist: 1536 + 544 + overhead ~= 2330B > 2048B. Impossible.
+
+This is a HARD non-volatile-storage wall (not a RAM-placement puzzle like Phase 1):
+the ciphertext (1568B) is larger than EEPROM(1024B) + free RAM(~250B) combined.
+dec cannot regenerate u/v on its own (it does not know the encryption randomness
+r until AFTER it has decrypted), so the ct MUST be stored somewhere to run dec.
+
+### Why it happens
+n=256 fixes each poly at 512B; K=4 needs 3 live poly buffers = 1536B, leaving too
+little RAM. EEPROM is only 1024B. There is simply not enough writable storage on a
+UNO to hold a 1568B ciphertext alongside the working set.
+
+### Decision (user, 2026-07-13): STREAM ct OVER SERIAL
+Matches the project's own streaming plan ("output to Serial byte-by-byte").
+The serial-connected PC acts purely as the KEM "channel"/buffer that carries the
+ciphertext — it performs NO crypto. This is exactly how a real KEM works: the
+encapsulator transmits ct over a wire to the decapsulator.
+
+  ENC: UNO computes ct one poly at a time, streams the bytes out over serial as
+       hex; PC saves them. UNO keeps only the 32B shared secret K_enc.
+  DEC: PC replays ct back (twice — once to decrypt to m', once for the FO
+       re-encryption compare). UNO pulls it in small flow-controlled chunks,
+       processing one poly at a time; ct is never fully in RAM.
+
+Never more than 3 poly buffers + a tiny line buffer in RAM. ct never fully resident.
+Rejected alternatives: runtime flash self-programming (Optiboot SPM too fiddly/risky);
+declaring it a hard limit (streaming is viable, so we solve it instead).
+
+### Status — SOLVED ON HARDWARE (2026-07-14)
+The streaming approach WORKS. Full enc+dec ran on the UNO with the ct streamed
+over serial to/from host_ct_relay.py (PC = dumb ct buffer, zero crypto). Result:
+ALL PASS, K_enc==K_dec, dec return code 0. ENC 3046ms, DEC 3779ms (dec includes
+~196 serial round-trips for the two ct replay passes). RAM 162B free at compile —
+roomier than 768, because streaming means no overflow buffer resident. The
+"1568B ciphertext doesn't fit on the board" wall is beaten by never keeping the
+whole ct on the board at all. (First two run attempts failed on PC-relay bugs,
+NOT crypto — see Problem Phase2-F.)
+
+## Problem Phase2-E — poly_tomsg Corrupts Message for Negative Coefficients (2026-07-14)
+
+### What it is
+Discovered while bringing up ML-KEM-1024 with a PC test harness (before any
+hardware run). Symptom: enc and dec did not round-trip — decryption recovered a
+completely wrong message, so K_enc != K_dec.
+
+Root cause: in poly_tomsg the coefficient was cast with (uint16_t)r[i] BEFORE
+mapping to the positive representative:
+    uint32_t t = (uint16_t)r[8*i+j];        // WRONG for negative r[i]
+poly_reduce (Barrett) leaves coefficients CENTERED in [-q/2, q/2], so many are
+negative. (uint16_t)(-1615) = 63921, which the magic-constant decode turns into
+the wrong message bit. The Kyber reference maps to [0,q) first (its positive-map
+line is written but relies on 32-bit sign extension of int16->uint32; the clean
+equivalent is to add ((c>>15)&q) before the decode).
+
+### How it was found (methodical isolation, all on PC vs the liboqs reference)
+  1. 11-bit / 5-bit bit-packing round-trip test:            PASS (not the bug)
+  2. reference decrypts MY ciphertext -> recovers m:        PASS (enc is correct)
+  3. MY dec on the reference ciphertext:                    FAIL (dec is the bug)
+  4. MY u-decompress vs reference decompress, byte-exact:   PASS (not decompress)
+  5. dumped reference pre-tomsg mp -> had NEGATIVE coeffs
+  6. ran buggy vs positive-mapped tomsg on that mp:
+       buggy   == reference message: NO
+       fixed   == reference message: YES   <-- confirmed root cause
+
+### Fix
+    int16_t c = r[8*i+j];
+    uint32_t t = (uint16_t)(c + ((c >> 15) & (int16_t)Q));  // map to [0,q) first
+    t = ((t << 1) + 1665) * 80635 >> 28;
+After the fix the full PC harness reports ALL PASS: indcpa round-trip,
+K_enc==K_dec (FO), and tamper detection.
+
+### Scope / impact
+Same buggy tomsg existed in ML-KEM-768 (k768_kem.c, both copies) — FIXED there
+too, since 768 is not yet hardware-confirmed and could fail for keys whose
+decrypted poly has negative coeffs. ML-KEM-512 (Methods 3/4/5) uses the same
+(uint16_t)-cast form and was CONFIRMED on hardware — its test keys happened to
+yield non-negative coeffs. Left untouched (proven, working, out of current scope)
+but flagged as a latent issue if ever re-tested with different keys.
+
+### Lesson
+"Identical to the proven 512 code" is not proof of correctness — the 512 test
+just never exercised the negative-coefficient path. A PC round-trip harness
+against the liboqs reference caught this in minutes and saved a blind hardware
+debugging cycle.
+
+## Problem Phase2-F — ML-KEM-1024 Failed on Hardware (twice) Due to PC-Relay Bugs, Not Crypto (2026-07-14)
+
+### What it is
+First real hardware runs of ML-KEM-1024 kept failing during DECAPSULATION even
+though the crypto was PC-validated. Two separate, misleading failure modes:
+
+  Symptom 1 — the "endless NEXT" stall.
+    The Serial Monitor showed enc finish (KENC printed) then "[DEC] Starting...",
+    "CT_REWIND", then "NEXT NEXT NEXT..." forever with no result.
+    CAUSE: the test was being watched in the Arduino Serial Monitor, which can
+    only DISPLAY text. During dec the UNO streams the ct back IN, printing "NEXT"
+    and blocking on Serial.readBytesUntil for the PC to send the next 16 bytes.
+    The Serial Monitor cannot answer NEXT, so every request timed out (8s each)
+    and dec never progressed. This test CANNOT be run from the Serial Monitor —
+    it REQUIRES host_ct_relay.py, which both captures ct during enc and replays
+    it during dec. (The Monitor also locks the COM port, so the relay can't even
+    open it: "could not open port 'COM3': Access is denied".)
+
+  Symptom 2 — dec runs to completion but RESULT FAIL (match=0, ret=1).
+    Once the relay was running, dec finished but rejected the ct (ret=1 = implicit
+    rejection) and returned a different K. Root cause was in host_ct_relay.py, in
+    TWO stacked bugs:
+
+    Bug 2a — reset_input_buffer() ate CT_BEGIN.
+      Startup did:  open port; sleep(2.0); reset_input_buffer().
+      Opening the port resets the UNO; ~1.5s later setup() prints "CT_BEGIN".
+      That lands in the buffer right at the 2.0s mark, and reset_input_buffer()
+      then WIPED it. Without CT_BEGIN the relay's `collecting` flag never turned
+      on, so all 98 ct hex lines were ignored — "stored ciphertext = 0 bytes".
+      During dec the relay replayed an EMPTY ct, so the UNO decrypted all-zero
+      bytes -> wrong m' -> FO re-encrypt mismatch -> ret=1, K mismatch.
+      FIX: flush stale bytes IMMEDIATELY after open (before the sleep), so the
+      later CT_BEGIN survives.
+
+    Bug 2b — em-dash crashed the relay echo on a cp932 (Japanese) console.
+      The UNO banner contains "—" (U+2014). Fixing 2a let that line reach the
+      relay's print(), which crashed with UnicodeEncodeError under the Windows
+      cp932 locale. (2a had been HIDING 2b: the old flush was also wiping the
+      banner, so the em-dash never printed.)
+      FIX: sys.stdout.reconfigure(encoding="utf-8", errors="replace") at startup.
+
+### Why it happened
+The failure surface for a streamed-ciphertext KEM is split across three programs
+(UNO firmware + PC relay + whatever holds the COM port). A green "crypto passes on
+PC" says nothing about the transport. Both real bugs were on the PC side, and each
+masked the next, so the on-chip symptoms (endless NEXT; ret=1) pointed nowhere
+near the actual cause.
+
+### Fix / outcome
+Both relay bugs fixed in host_ct_relay.py. Next run: "stored ciphertext = 1568
+bytes (OK)" and "RESULT ALL PASS: K_enc == K_dec", ret=0. The crypto was correct
+on the very first faithful transfer — it had never actually been exercised before.
+
+### Lessons
+  1. A streaming test needs the RELAY running, never the Serial Monitor. Only one
+     program can hold the COM port; the Monitor can display but not answer NEXT.
+  2. When flushing a serial port after an auto-reset, flush BEFORE the settle
+     delay, not after — otherwise you discard the very first real line.
+  3. Assume non-UTF-8 consoles exist (cp932 here). Make host-side echo
+     encoding-tolerant or the firmware's cosmetic banner can kill the harness.
+  4. "Crypto PASSES on PC" != "the on-device test PASSES". Validate the transport
+     (ct-in == ct-out) as its own checkpoint before blaming the math.
+
+## Problem Phase2-G — Falcon-512 (FN-DSA) SIGNING Cannot Run on a UNO; Reorder Decision (2026-07-14)
+
+### What it is
+Phase 2's implementation order put FN-DSA-512 (Falcon) as the 3rd algorithm.
+On inspection, Falcon SIGNING is not merely tight on a UNO — it is a hard wall,
+for two independent reasons:
+
+  1. RAM. Falcon-512 signing needs < 40 KB of RAM for temporaries (per the Falcon
+     authors). The UNO has 2 KB total. That is ~20x over. Even the most aggressive
+     microcontroller ports (Pornin, Cortex-M4) target 64-192 KB devices and still
+     cannot shrink signing below tens of KB — the FFT LDL sampler tree is
+     inherently large and cannot be streamed the way a Kyber ciphertext can.
+  2. FLOATING POINT. Falcon signing runs a double-precision FFT Gaussian sampler
+     (samplerz); it is ~92% of signing cost. The ATmega328P is 8-bit, integer-only,
+     NO FPU. A single 512-point double FFT array alone is 4 KB+ — already over the
+     whole RAM budget before any sampling. There is NO known Falcon signing
+     implementation for an AVR-class device, and the arithmetic above shows why
+     there cannot be one.
+
+Falcon VERIFICATION, by contrast, is integer-only (NTT mod q=12289) and small
+(~two 512xint16 polys ~1 KB each + a SHAKE state); it should fit ~2 KB on a UNO
+with the same streaming tricks used for Kyber (pk h pre-NTT'd in PROGMEM, hash
+the challenge coefficient-by-coefficient instead of storing it).
+
+Sizes (confirmed): Falcon-512 pk 897B, sk 1281B, sig 666B (compressed) / 690B.
+
+### Why it happens
+Falcon's security/compactness comes from trapdoor sampling over NTRU lattices,
+which is defined over the reals and needs high-precision FFT. That math does not
+fit in 2 KB and does not run without floating point. This is a property of the
+scheme, not of our implementation.
+
+### Decision (user, 2026-07-14): REORDER — do SLH-DSA-128s next, defer Falcon to verify-only
+Rather than burn effort on a known-impossible signing path, jump to the one
+signature family that CAN plausibly do FULL sign+verify on a UNO: SLH-DSA
+(SPHINCS+), which is pure hashing — no matrices, no floats, naturally streamable.
+Falcon will come back later as VERIFY-ON-UNO + sign-on-PC (mirrors real Falcon
+deployment: cheap verify on constrained devices, heavy sign on a server).
+
+### Lesson
+Not every NIST PQC operation is portable to every device. "Face the problem
+first" here means proving on paper that Falcon signing is out of reach for a 2 KB
+FPU-less chip — a legitimate Phase-2 result ("which work, which don't, and why").
+
+## Problem Phase2-H — SLH-DSA-128s: 7856-Byte Signature Fits Nowhere Writable On-Chip (2026-07-14)
+
+### What it is
+SLH-DSA-SHA2-128s (SPHINCS+, FIPS 205) is the current target — the one signature
+family that CAN do full sign+verify on a UNO (pure SHA-256 hashing, no floats, no
+matrices, streamable). Keys are tiny (PK 32B, SK 64B). But the SIGNATURE is 7856
+bytes, and there is nowhere writable on the UNO to hold it:
+  - RAM    = 2048 B  -> far too small.
+  - EEPROM = 1024 B  -> also too small (7856 > 1024). "Page it in 1KB windows"
+                        lets you STREAM PAST the signature but not RETAIN it, so
+                        EEPROM cannot carry a signature from a sign step to a
+                        separate verify step.
+  - Flash  = 30 KB   -> big enough, but read-only at runtime (writing freshly
+                        made bytes needs the bootloader-SPM trick we rejected as
+                        too fiddly/risky in Phase 1).
+
+### Why it happens
+SPHINCS+ trades key size for signature size: security comes from a large hypertree
++ FORS structure whose signature is inherently kilobytes. n=16, but d*(len+h')*n
+for the hypertree alone is 4928 B, plus 2912 B of FORS, plus the 16 B randomizer.
+This is fundamental to the "s" parameter set, not an encoding artifact.
+
+### Solution (self-contained, no PC at runtime) — user chose on-chip over PC relay
+Never hold the whole signature. Split the test so each half stays within limits:
+  VERIFY: a KNOWN-GOOD signature (made on PC) lives in PROGMEM/flash (0 RAM,
+          read directly). The verifier streams through it, recomputes the
+          hypertree root, and compares to PK.root. PASS/FAIL.
+  SIGN:   emit the 7856 signature bytes in order into a rolling SHA-256; compare
+          the final digest to an expected digest precomputed on PC (32 B in
+          PROGMEM). Proves the signer produced the EXACT correct bytes without
+          ever storing them. (Optionally mirror the last 1 KB into EEPROM for
+          eyeball spot-checks.)
+This is cleaner than EEPROM windowing and needs no PC while the test runs; the PC
+only precomputes the key/known-sig/expected-digest ahead of time.
+
+### Second obstacle (open, to be measured): SIGNING TIME
+128s = "small signature, SLOW signing". A signature costs on the order of ~10^6
+SHA-256 blocks (FORS 14x4096 leaves + a 7-layer hypertree of WOTS+ Merkle trees).
+On a 16 MHz AVR this may be MINUTES. Acceptable for "possible on a tiny device",
+but it MUST be measured on hardware, not estimated. Verify is far cheaper.
+
+### Plan
+PC-validate a byte-exact SHA2-128s against official FIPS 205 KATs FIRST (Kyber
+lesson), add an AVR SHA-256, then port streaming sign+verify. See
+claude work/SLH-DSA-128s/PLAN.txt.
+
+---
+
+## Problem Phase2-I — SLH-DSA-128s: The Sketch Fit in RAM On Paper, But the STACK Did Not (2026-07-15)
+
+### Symptom
+First hardware run of SLH_DSA_128s.ino. The IDE was happy:
+  Sketch uses 26574 bytes (82%) of program storage space.
+  Global variables use 424 bytes (20%) of dynamic memory, leaving 1624 bytes.
+Serial Monitor printed only:
+  === SL=== SL
+...forever. Six characters, over and over. Never reached the banner's end, never
+reached [VERIFY].
+
+### What it actually was
+Stack overflow -> the board resets -> boots -> prints 6 chars -> overflows ->
+resets. An infinite crash loop.
+
+The IDE's "leaving 1624 bytes for local variables" is the trap. That number
+counts ONLY globals (.data + .bss). It says nothing about how deep the call stack
+goes. Measured with `avr-gcc -fstack-usage` + a call-graph walk over the linked
+ELF, the real peak was:
+  slh_stream_verify_lo   ~1994 B   (frame 1156 alone)
+  slh_stream_sign_lo     ~2136 B
+...against 1624 B of free RAM. Both paths overran by 400-500 B. It was never
+going to run; the overflow just happened to land on the Serial TX buffer.
+
+### Why only 6 characters, and why before the banner finished
+The Arduino AVR core compiles with -flto by default (see platform.txt:
+`compiler.c.flags=... -flto`). With LTO, slh_stream_verify_lo was inlined into
+setup(), so its ~1.2 KB frame was allocated in setup()'s PROLOGUE — before the
+first Serial.println ran. The stack pointer landed on top of the globals
+immediately, the first few characters escaped the TX buffer, then the buffer and
+the return address were overwritten, and the CPU jumped into nowhere.
+
+This is why the crash looked like it happened "at the banner": the banner was
+just the first code to touch the already-corrupted RAM.
+
+### Why the stack was so deep — three separate causes
+1. verify_lo held a 704 B `layer` buffer: one whole XMSS hypertree layer (WOTS
+   sig 560 B + auth path 144 B), read from flash in one gulp.
+2. wots_pk_leaf_inc held `uint32_t vm[35]` = 140 B to store 35 WOTS values.
+   Every FIPS 205 parameter set has lg_w = 4, so each value is a NIBBLE. 105 B
+   wasted, in the deepest frame of the whole call chain.
+3. fors_stream (~490 B of buffers) was inlined into slh_stream_sign_lo, so its
+   buffers stayed live through the hypertree phase that runs afterwards — two
+   phases that never overlap in time were paying for each other's RAM.
+
+### Fix
+Stream harder, and stop letting the compiler merge frames that shouldn't coexist.
+  - The signature is read strictly front-to-back, so verify now pulls it n=16
+    bytes at a time through a tiny reader (slh_rd_t / rd_next) instead of
+    buffering a layer. Killed the 704 B `layer` and the 208 B FORS tree buffer.
+  - The k=14 FORS roots are folded into the pk_fors hash as each one appears
+    (open-codes h_t = sha2_256_tl), instead of parking 224 B of roots. Done in
+    BOTH verify_lo and fors_stream.
+  - base_2b_u8 / wots_csum_u8: same logic, byte output. -105 B in the deepest
+    frame.
+  - fors_stream marked __attribute__((noinline)) — load-bearing, not cosmetic.
+    It is what stops LTO from stacking the FORS buffers on top of the hypertree.
+  - The .ino keeps verify and sign in their own noinline functions, and scopes
+    pk/sk to the call that needs them, so setup() no longer holds everything.
+
+Result (measured, avr-gcc 7.3 + call-graph walk over the linked ELF):
+  verify_lo frame   1156 -> 607 B
+  sign_lo   frame   1068 ->  373 B   (fors_stream now separate, 710 B)
+  verify peak      ~1994 -> 1448 B (+23 B worst ISR) = 1471 B
+  sign   peak      ~2136 -> 1458 B (+23 B worst ISR) = 1481 B
+  free RAM 2048 - 443 globals = 1605 B  ->  ~130 B margin on both paths
+  Flash 26574 -> 27786 B (86%).
+
+Correctness held throughout: the PC harness still shows the lean paths producing
+a BYTE-IDENTICAL signature to the reference (SHA-256 EAB77239...), LEAN VERIFY
+good = 1, and rejection of a flipped byte in every region of the signature
+(R / FORS / hypertree), a wrong message, and a wrong public key.
+
+### Lessons
+1. "Global variables use N bytes, leaving M for local variables" is NOT a RAM
+   budget. It is a globals report. On an AVR the stack is the thing that kills
+   you, and nothing in the IDE measures it. Use `-fstack-usage`.
+2. A repeating truncated banner = reset loop = almost always stack overflow.
+   The corrupted thing (Serial buffer) is rarely the guilty thing.
+3. -flto changes WHERE the stack is spent. It can hoist a callee's whole frame
+   into its caller's prologue, so a crash can precede the code that "caused" it.
+   noinline is a legitimate memory tool on a 2 KB device.
+4. Buffers for phases that never overlap in time still cost RAM at the same time
+   if the compiler inlines them into one frame.
+5. Reference implementations size scratch arrays for clarity (uint32_t for a
+   nibble). On a 2 KB device those choices are the difference between fitting
+   and not.
+6. THE MEASUREMENT MUST BE ON THE LINKED ELF. Disassembling unlinked .o files
+   shows every call as an unresolved relocation (`call 0 <rev8_be32>`), which
+   silently produces a call graph with no edges and a happy, wrong answer.
+
+### Still to confirm on hardware
+Peaks above are static analysis. The sketch now paints free RAM at boot and
+reports the true high-water mark after each phase, so the next run measures the
+margin instead of trusting this arithmetic.
+
+---
+
+## Problem Phase2-J — SLH-DSA-128s: Signing Takes ~13 HOURS on the UNO (2026-07-16)
+
+### What happened
+The RAM fixes from Phase2-I worked. On real hardware:
+  [VERIFY] ret=1 (1=ok)  ms=25465
+  [VERIFY] PASS
+  [VERIFY] peak stack=1481B  untouched margin=142B
+Verify PASSES on an Arduino UNO R3 in 25.5 seconds, with 142 B of RAM to spare.
+The static stack analysis was accurate to 10 bytes (predicted 1471, got 1481).
+
+Then SIGN ran for 30+ minutes with no output. The upload note had said "expect
+MINUTES". That estimate was wrong.
+
+### The real number (measured, not estimated)
+Counted SHA-256 compressions on the PC for the exact code the chip runs, then
+calibrated against the one real datapoint we had — the 25465 ms verify:
+  verify_lo         2,199 compressions  -> 25,465 ms = 11.58 ms per compression
+  sign_lo       3,970,586 compressions  -> ~45,980,000 ms = 12.8 HOURS
+  reference sign 2,218,169 compressions
+  sign / verify = 1806x
+
+### Why — this is not a bug, it is what "128s" means
+"s" = small signature, SLOW signing. Verify walks ONE path down each tree. Sign
+has to BUILD every tree:
+  FORS      : 14 trees x 4096 leaves               =   ~115,000 hashes
+  Hypertree : 7 layers x ~512 WOTS leaves x 525    = ~3,800,000 hashes
+1806x is the honest ratio. Nothing is broken; the chip is doing the work.
+
+### Two real, unattempted speedups
+1. OUR signer is 1.79x the reference (3.97M vs 2.22M compressions). That is the
+   price of the Phase2-I fix: having dropped the 704 B layer buffer, sign_lo
+   re-derives each layer root from scratch with xmss_node_lo (512 WOTS leaves)
+   instead of reading it back from the buffer. Standard treehash computes the
+   auth path AND the root in ONE pass; we do two. Fusing them recovers most of it
+   (~7 h) but needs a 144 B auth buffer against only ~165 B of sign margin.
+2. sha2_256_compress costs ~185,000 cycles at 16 MHz (11.58 ms). A decent AVR
+   SHA-256 is 20,000-30,000 cycles. This is the DIRECT BILL for the -18 KB Flash
+   win in Phase2-H (we replaced the hand-unrolled reference with a rolled loop +
+   PROGMEM constants to make it fit at all). Partial unrolling (e.g. 8 rounds)
+   inside the ~4.5 KB of Flash headroom could give 2-4x.
+   Both together: plausibly ~2-3 h.
+
+### Decision (user, 2026-07-16)
+Leave it running. The result is the finding. Documented in plain words in
+claude work/SLH-DSA-128s/REPORT.md.
+
+### Lessons
+1. MEASURE TIME, DON'T ESTIMATE IT. Counting the compressions took 40 seconds and
+   would have caught this before the board was ever flashed. The user waited 30
+   minutes for something that needed 13 hours. Same lesson as Phase2-H's flash
+   guessing, in a new costume.
+2. An estimate written in a note gets re-read and re-trusted forever. "Expect
+   MINUTES" was carried from an earlier note into the upload note without anyone
+   re-deriving it. Delete or verify inherited numbers.
+3. Calibrate against a real hardware datapoint. One measured timing (verify) plus
+   a PC-side operation count gives an accurate prediction for the other path — no
+   need to guess AVR cycle counts.
+4. A memory win can be a time loss, and the bill arrives later. Dropping the
+   704 B layer buffer (Phase2-I) cost 1.79x in signing time. Rolling up SHA-256
+   (Phase2-H) cost ~6-8x in hash speed. Both were correct calls — it did not fit
+   otherwise — but the cost should be recorded at the time, not discovered later.
+5. "It fits and it is correct" is not the same as "it is practical". For the
+   comparison table, SLH-DSA-128s on UNO = verify practical (25 s), sign possible
+   but not practical (13 h).
+
+---
+
+## Problem Phase2-K — SLH-DSA-128f: The Chip Can Make a Signature It Cannot Hold (2026-07-16)
+
+### What it is
+SLH-DSA-SHA2-128f was picked as the next algorithm precisely because it needed
+ZERO new crypto — same slh_stream.c, same SHA-256, same streaming design as
+128s. Only the parameter set changes. It signs ~20x faster than 128s.
+
+But its signature is 17088 bytes, and that breaks the on-chip VERIFY test.
+
+### The wall
+  sketch code (measured)   19930 B
+  + 128f signature         17088 B
+  = 37018 B    vs   32256 B of UNO flash    -> OVER by 4762 B
+Even deleting the ENTIRE sign path (~4 KB, verified by measuring the 128s
+symbol sizes) leaves it ~700 B over. There is no version of this that fits.
+
+For 128s this worked (7856 B sig + 19930 B code = 27786 B, 86%). 128f's sig is
+2.2x bigger and simply crosses the line.
+
+### Why it happens
+128f trades signature size for signing speed: shallow FORS trees (a=12->6) and a
+tall hypertree of tiny subtrees (d=7->22, hp=9->3). More, smaller trees = more
+auth-path nodes to ship = bigger signature, but far less tree-building = faster
+signing. The sizes are structural, not an encoding artifact.
+
+So: **the chip can PRODUCE a 17088-byte signature it has NO ROOM TO STORE.**
+That is a genuinely interesting statement about tiny devices, and it is exactly
+the kind of thing this project exists to find.
+
+### What we do instead
+SIGN needs no stored signature at all — only a 32-byte expected digest. The chip
+emits all 17088 bytes in order into a rolling SHA-256 and compares the digest.
+Match = it produced the exact correct bytes. 32 bytes of evidence instead of
+17088. And signing is the expensive half anyway, so this is the harder,
+more interesting result.
+
+On-chip VERIFY for 128f would need the signature relayed in from a PC, exactly
+like ML-KEM-1024 does with its ciphertext (Problem Phase2-D). Not done.
+
+### Result (PC-validated, awaiting hardware)
+  Flash        17424 B (54%)  <- verify path gc's away; 14 KB spare
+  Globals        451 B -> 1597 B free
+  sign peak     1369 B  -> margin 228 B (roomier than 128s verify's 142 B)
+  predicted     ~38 min (196,955 SHA-256 compressions x 11.58 ms)
+  PC test       BYTE-IDENTICAL to the liboqs reference (A4EFB516...)
+
+### Lesson worth keeping — the PC test now tests what the chip runs
+For 128s, slh_stream.c had to exist TWICE (one for the PC test, one for the
+sketch) and they could silently drift apart. For 128f: none of that. Because
+slh_port.h only sets SLH_MIN_BUILD when ARDUINO is defined, the PC test can
+compile the SKETCH'S OWN .c files with the SKETCH'S OWN tuned slh_var.h. One
+build proves BOTH that the crypto is right AND that the tightened SLH_MAX_*
+(K 14->33, HP 9->3, A 12->6, M 30->34) do not overflow.
+DO THIS FOR EVERY FUTURE ALGORITHM. The 128s duplication should be retired.
+
+### Lesson — a measured constant makes the next algorithm free to predict
+One real hardware number (128s verify = 2199 compressions in 25465 ms =
+11.58 ms/compression) let us price 128f completely BEFORE flashing: sign =
+196,955 compressions -> 38 min. No guessing, no wasted upload. If the hardware
+lands near 38 min, every remaining algorithm can be priced the same way.
+
+---
+
+## Result Phase2-K (closed) — SLH-DSA-128f SIGN: PASS ON HARDWARE, TIMING MODEL VALIDATED (2026-07-16)
+
+Real Arduino UNO R3:
+  [SIGN] emitted 17088B  ms=2278105  seconds=2278
+  [SIGN] PASS  dg=A4EFB5168666B5A31E70270BBC976EF1654EE9838E8483C4F6DAA95313694340
+  [SIGN] peak stack=1407B  untouched margin=208B
+  === ALL PASS ===
+  Flash 16592B (51%), globals 432B, 1616B free.
+
+The digest is byte-exact -> the chip produced the exact correct 17088-byte
+SLH-DSA-128f signature, holding at most ~16 bytes of it at a time.
+
+PREDICTION VS REALITY (the point of this whole exercise):
+  sign time   : predicted 2281 s, measured 2278 s -> OFF BY 3 SECONDS (0.13%)
+  peak stack  : predicted 1369 B, measured 1407 B -> off by 38 B
+  digest      : exact match
+The timing model built from ONE hardware datapoint (128s verify = 2199 SHA-256
+compressions in 25465 ms = 11.58 ms/compression) predicted a 38-minute run to
+within 3 seconds. This is the direct answer to Phase2-J's mistake ("expect
+MINUTES" was never checked): from now on, price the algorithm on PC first
+(count compressions with -DSLH_EXPERIMENTAL, multiply by 11.58 ms) and only then
+decide whether it is worth flashing.
+
+SLH-DSA-128f is DONE (sign on-chip). Verify is impossible on-chip by flash
+(Phase2-K): the signature does not fit alongside the code.
+
+---
+
+## New-Work Track (started 2026-08-29) — going back to ML-KEM-512 for problems
+## BEYOND memory: timing side-channels, key storage, and a hardware-scope
+## correctness audit. All code for this track lives in
+## "new-work(8-29-2026 onward)/01-timing-leak-and-key-storage/", not
+## "claude work/", per user instruction (2026-08-29).
+##
+## The user asked, explicitly: face a problem that is REAL, not made up,
+## that has VALUE, that pushes the project to the edge — not just another
+## memory-fit puzzle. Below are five, found by actually building the PC
+## round-trip harness that Method 5 (Phase 1's finished, "ALL PASS on
+## hardware" ML-KEM-512 KEM) never got. That harness turned up three
+## separate, previously-undetected, real bugs in code the project believed
+## was proven — which is itself the headline finding.
+
+## Problem NW-1 — The FO Implicit-Rejection Branch Is a Timing Oracle (2026-08-29)
+
+### What it is
+k512_kem_dec() (Method 5, claude work/method5_kyber512_kem/k512_kem.c) ends
+with:
+    if (diff == 0) { memcpy(K_out, g_kem_tmp, 32); return 0; }
+    else            { rejection_key(z_pgm, K_out); return 1; }
+The ACCEPT path does a 32-byte memcpy. The REJECT path calls rejection_key(),
+a full SHA3-256 absorb+squeeze — at least one extra keccak_f1600 call. This
+is a data-dependent branch where "data" is whether the attacker's submitted
+ciphertext was accepted — exactly the information the Fujisaki-Okamoto
+implicit-rejection transform exists to hide. The reference Kyber
+implementation never branches here; it always computes BOTH the real key and
+the z-based reject key and picks with a constant-time cmov. Our AVR port
+branches instead (introduced while optimizing to avoid the extra compute
+when possible) and reopens exactly the hole the transform was designed to
+close: an attacker who can submit many ciphertexts and time the replies can
+tell accept from reject and mount a chosen-ciphertext attack on CCA security,
+math notwithstanding.
+
+### Why THIS chip makes it worse (ties to the "loop is slow" observation)
+On a desktop CPU this kind of gap is nanoseconds — needs an oscilloscope or
+thousands of statistical timing samples to see at all. On this AVR, Keccak
+is already established as slow (Problem 3: ~50-200ms per keccak_f1600 call;
+SLH-DSA's hardware-measured cost for a comparable-sized permutation is
+11.58ms/call, and Kyber's Keccak-f[1600] state is BIGGER — 25xuint64 vs
+SHA-256's 8xuint32 — so real AVR cost per call is higher, not lower). The
+"extra SHA3-256 on reject" is not a nanosecond gap here; it should be tens of
+milliseconds, trivially visible on a Serial Monitor with nothing more than
+millis(). What is a subtle, hard-to-exploit side-channel on a server CPU
+becomes an obvious, stopwatch-exploitable oracle on a slow embedded chip —
+that IS the novel, device-specific finding.
+
+### PC proof (pc_test/timing_harness.c, call-count method proven in Phase2-J/K)
+Counting keccak_f1600 calls (architecture-independent, converts to AVR ms via
+the 11.58ms/call constant) instead of trusting PC wall-clock:
+  branchy dec, ct VALID     f1600(dec)=28
+  branchy dec, ct TAMPERED  f1600(dec)=29   <- the timing oracle, one extra call
+  const-time dec, VALID     f1600(dec)=29
+  const-time dec, TAMPERED  f1600(dec)=29   <- identical, leak closed
+
+### Fix — k512_kem_dec_ct() (new-work/src/k512_kem.c)
+Always compute the rejection key, always do a 32-byte pass, and SELECT the
+output with a branchless bitmask (OR-fold diff to 0/1, no comparison
+instruction, no `if`) instead of branching. rejection_key()'s output reuses
+r_prime[32] (dead after enc_verify() returns) so the fix costs ZERO extra
+stack — only extra TIME (the accept path now always pays for the SHA3-256
+call the branchy version only paid on reject). That is the honest, stated
+price of constant-time implicit rejection on a chip this slow.
+PC-validated: correctness and tamper-rejection both hold with the fix
+(pc_test/debug14.c) — same behavior, just no longer visible in the clock.
+
+### Status
+FIXED and PC-proven (2026-08-29). Arduino sketch built to get the real ms
+gap on hardware: new-work/.../ARDUINO_SKETCH/K512_TIMING_LEAK/. Awaiting
+hardware run.
+
+---
+
+## Problem NW-2 — poly_tomsg Corrupts ML-KEM-512 Decryption Too (2026-08-29)
+
+### What it is
+While building the PC round-trip harness (this project's own "Phase2-E"
+discipline — "PC harness BEFORE hardware" — which Method 5 never got, having
+gone straight from Method 4 to the UNO), k512_stream_enc()+k512_stream_dec()
+round-tripped through the real EEPROM path at ~47% bit agreement — i.e.
+statistically RANDOM. Method 5's own hardware log claims "ALL PASS" for this
+exact code.
+
+### Root cause
+poly_tomsg() still had the exact bug already logged as "Problem Phase2-E"
+for ML-KEM-768/1024 (2026-07-14): casting a NEGATIVE Barrett-reduced
+coefficient straight to uint16_t corrupts the decoded bit ((uint16_t)(-1664)
+= 63872, which the magic-constant decode maps to the wrong bit). That entry
+explicitly says: "ML-KEM-512 (Methods 3/4/5) uses the same (uint16_t)-cast
+form and was CONFIRMED on hardware — its test keys happened to yield
+non-negative coeffs. Left untouched... flagged as a latent issue if ever
+re-tested with different keys." That is exactly what happened: this new PC
+harness IS "re-tested with different keys/inputs" (fresh coins), and
+poly_reduce's Barrett reduction DOES hand back a negative representative
+(e.g. -1664 instead of the equivalent +1665) often enough that roughly half
+the message bits decoded wrong.
+
+### Proof (isolated bisection, pc_test/debug6..12.c)
+Traced the corruption stage by stage: gen_matrix vs an independent Python
+hashlib.shake_128 reference (exact match), mont_red/fqmul/barr_red vs a
+Python emulation of the exact C integer semantics (exact match),
+poly_frommsg/poly_tomsg round-trip alone (exact match), compress/decompress
+alone (exact match) — but frommsg -> [full u/v pipeline with sp=ep=epp
+forced to 0, so u=0 and v=Compress(m) exactly, zero noise] -> decode gave
+WRONG bits, isolating the bug to poly_tomsg's own cast, not the surrounding
+math.
+
+### Fix (same shape as Phase2-E's fix for 768/1024)
+    int16_t c = r[8*i+j];
+    uint32_t t = (uint16_t)(c + ((c >> 15) & (int16_t)K512_Q));  // map to [0,q) first
+PC-validated: full enc+dec round trip through the real EEPROM path now
+matches 256/256 bits (pc_test/debug8.c), for every input tried.
+
+### Lesson — the historical claim was the actual bug
+"Confirmed on hardware, its test keys happened to avoid the negative-
+coefficient path" was treated as closed. It was a coincidence report, not a
+proof, and the project's own log said so ("flagged as a latent issue") but
+the flag was never acted on because Method 5 never got a PC harness. The
+fix belongs in claude work/method5_kyber512_kem/k512_kem.c too (out of
+scope for this session, which works only in new-work/ per instruction —
+flagging here so Phase 1's "DONE" status gets revisited).
+
+---
+
+## Problem NW-3 — barr_red's Rounding Bias Silently Becomes Zero on Real AVR (2026-08-29)
+
+### What it is — the most severe finding of this session
+barr_red() (Barrett reduction, called after nearly every NTT butterfly and
+basemul accumulation — thousands of times per encrypt/decrypt):
+    int16_t t = (int16_t)(((int32_t)v * a + (1 << 25)) >> 26);
+`(1 << 25)` is an `int` literal. On the PC (gcc, 32-bit int) that is
+33554432 — correct, and is why every PC test in this session up to this
+point had been passing. `int` on AVR-GCC is 16 BITS. A left-shift by 25 on a
+16-bit type is undefined behaviour (shift count >= type width), and this is
+not theoretical: disassembling this exact expression compiled for
+atmega328p (avr-gcc -O0) shows the compiler constant-folds `(1<<25)` to
+LITERAL ZERO (`sts ...,r1` four times — r1 is gcc's always-zero register).
+
+### Proof it actually breaks the math, not just "less precise"
+Patched a copy of barr_red to use bias=0 (what AVR really computes) and
+compared against the correct (bias=33554432) version for a spread of
+inputs (pc_test/debug15.c). This is not a small rounding wobble — it is a
+different function for negative inputs:
+    a=   -1   correct=   -1   AVR-real=  3328   DIFFERS
+    a= -100   correct= -100   AVR-real=  3229   DIFFERS
+    a=-1664   correct=-1664   AVR-real=  1665   DIFFERS
+    a=16000   correct= -645   AVR-real=  2684   DIFFERS
+Without the bias, negative inputs are barely reduced at all instead of
+being brought into the tight (-Q,Q) range the rest of the pipeline assumes
+— which matters because compress/decompress's to_pos() only corrects ONE
+multiple of Q, so a value this far out of range can come out wrong on the
+OTHER side too.
+
+### Why this was never caught
+Every PC-side "PC harness before hardware" test this project has ever run
+(Phase2-E's ML-KEM-768/1024 harness included) compiles with a normal
+desktop compiler, where `int` is 32 bits and this exact literal is
+harmless. The bug is invisible on the very tool built specifically to catch
+bugs before flashing, because the PC test environment and the AVR target
+disagree on a basic type width. This is the "implementation loses its
+value" problem the user asked about, in its purest form: the safety net
+itself has a blind spot shaped exactly like the target platform's
+difference from a PC.
+
+### Fix
+    int16_t t = (int16_t)(((int32_t)v * a + ((int32_t)1 << 25)) >> 26);
+Casting the `1` to int32_t BEFORE the shift makes the shift operate on a
+32-bit operand on every platform, so PC and AVR compute the identical
+33554432 bias. Verified by disassembling the fixed expression for
+atmega328p: registers now load 0x02000000 (33554432) instead of zero.
+grep confirms this was the ONLY `<<25`-or-deeper shift on a plain literal
+in the codebase; every other wide shift already had an explicit uint32_t
+cast on its left operand.
+
+### Status and open question
+FIXED in new-work/src/k512_kem.c (PC round-trip still 256/256 after the
+fix, combined with NW-2). NOT YET CONFIRMED ON HARDWARE. This calls into
+question whether Method 5's "ALL PASS on hardware" (Phase 1, 2026-06-25)
+was really exercising correctly-reduced arithmetic, or was passing for some
+other reason (lucky operand ranges for that specific keypair/run, or the
+K_enc==K_dec self-consistency check tolerating internally-consistent-but-
+wrong arithmetic in a way this session has not fully ruled out). The
+K512_TIMING_LEAK Arduino sketch built for NW-1 includes this fix and will
+give a direct, live answer: if it now round-trips cleanly on real hardware
+where Method 5 also claimed to, that is strong evidence this was the (or a)
+real cause; if Method 5's original code is retested unmodified and still
+reports PASS, the self-consistency-question needs a second look. Either
+result is worth having — this is exactly the kind of edge the user asked
+this track to find.
+
+---
+
+## Problem NW-4 — The In-Place CBD Trick Corrupts Its Own Unread Input (2026-08-29)
+
+### What it is
+cbd3_inplace()/cbd2_inplace() (RAM-saving trick: write the sampled noise
+polynomial back into the SAME buffer the SHAKE squeeze output was read
+from, r=g_b aliasing buf=GB_SQZBUF=g_b+200) writes int16_t output at 8
+bytes/iteration while reading uint8_t input at 3 bytes/iteration (CBD3) or
+2 bytes/iteration (CBD2), starting only 200 bytes ahead. The write cursor
+is faster than the read cursor, so it inevitably overtakes and clobbers
+squeeze bytes before later loop iterations get to read them.
+
+### Proof (pc_test/debug9.c)
+Filled the squeeze buffer with a known, distinct byte pattern, ran
+cbd3_inplace(), and compared against an independent (non-aliased) CBD3
+computed from a SNAPSHOT of the same clean bytes: 65 of 256 output
+coefficients (25%) differ from what a correct CBD3 would have produced.
+
+### Why it does NOT explain NW-2's decrypt failure (checked, not assumed)
+CBD's formula (popcount difference of two small bit groups) always outputs
+a value in [-3,3] regardless of what bytes it reads — including corrupted
+ones — so the corrupted sp/ep/epp are still valid-shaped small noise
+polynomials, just not drawn from the intended distribution. Patching this
+bug alone (pc_test/debug10.c, snapshot-then-compute cbd3_safe/cbd2_safe)
+did NOT fix the enc/dec round trip (still ~55% bit agreement) — confirming
+NW-2 and NW-3 are the real correctness causes, and this is a SEPARATE,
+narrower defect: it weakens the STATISTICAL quality of the noise sampling
+(security margin), not the correctness of decryption.
+
+### Status — FIXED (2026-08-30), ZERO extra RAM, after two false starts
+
+Found a genuine zero-RAM fix: place the squeezed-random-byte window far
+enough from byte 0 that the (faster) write cursor cannot reach it before
+the (slower) read cursor has already consumed it, for every iteration.
+Solving "offset + RATE*i > 8*(i-1) + 7 for all i up to 63" gives offset>377
+for cbd2 (RATE=2) and offset>314 for cbd3 (RATE=3) — both fit inside the
+existing 512B g_b buffer (GB_CBD2_BUF=384, GB_CBD3_BUF=320) with room to
+spare. See src/k512_kem.c for the full derivation in comments.
+
+Two real mistakes were made and caught before landing on the working fix
+(kept here because they're as instructive as the fix itself):
+
+  1. FIRST ATTEMPT: split cbd3's 192 needed bytes into a "hi" chunk (early
+     iterations) and a "lo" chunk (late iterations), placed lo at byte 0
+     thinking "early iterations' writes haven't reached it yet." Backwards
+     — early WRITES land at LOW addresses, so lo (needed LATE) is exactly
+     what gets clobbered FIRST. Caught immediately: 56/256 mismatches
+     against a clean reference (pc_test/debug17.c), re-derived the correct
+     placement (late-needed data must go at the HIGH end, not the low end).
+
+  2. SECOND MISTAKE, much more serious: keccak_squeeze_raw always writes a
+     FULL 136-byte rate-sized block, not just the bytes actually needed.
+     GB_CBD2_BUF=384 satisfies the SAFETY margin (needs >377) but squeezing
+     directly there writes [384,520) — 8 BYTES PAST THE END OF g_b (512),
+     silently corrupting the first 4 int16 values of g_c (the NEXT global
+     in memory, static int16_t g_a/g_b/g_c declared consecutively). This
+     produced exactly 4/256 mismatched u_0 coefficients (i=0..3) in the
+     full pipeline, invisible in isolated cbd2_inplace()-only tests (which
+     don't touch g_c) and invisible in the SAFETY-margin arithmetic (which
+     only checked the 128 NEEDED bytes fit, not the 136 WRITTEN bytes).
+     Root-caused by tracing g_c[0] with print statements immediately before
+     and after a gen_ep_poly() call it should have had no effect on
+     (pc_test/debug42.c) — it changed from -783 to 3220. Fix: squeeze into
+     temp space first (GB_CBD2_TMP=0, guaranteed to fit: 0+136=136<512),
+     then memcpy only the 128 needed bytes into the final safe offset —
+     mirroring the relocate trick already used for cbd3's second block.
+
+### A costly detour: a broken macro-rename test trick produced fake "golden"
+### results that pointed at the wrong culprit for a long stretch
+While chasing (2) above, several PC-side comparison tests (debug20 through
+debug27, debug29, debug31) used `#define gen_sp_poly gen_sp_poly_ORIG`
+before `#include "../src/k512_kem.c"` to install a "clean, non-aliased"
+replacement for comparison. This is broken: the #define is textual and
+renames EVERY reference inside the included file, including k512_stream_enc's
+OWN internal call sites — so the "replacement" function defined after
+#undef was dead code, and the tests were silently still exercising the
+REAL (buggy) implementation the whole time, including a run that appeared
+to show a fully non-aliased "golden" CBD ALSO failing (debug20), which
+briefly looked like proof the bug was somewhere else entirely. Caught by
+building a genuinely separate reverted COPY of the source file
+(pc_test/k512_kem_OLDCBD.c, a real standalone .c file, no macro tricks) and
+comparing against that instead — which correctly showed the pre-NW-4 code
+passing reliably across 8 different messages (pc_test/debug34.c) while the
+broken-fix code failed all 8, giving a trustworthy signal to keep digging.
+LESSON: `#define <name> <name>_SUFFIX` before including a .c file renames
+occurrences INSIDE that file too, not just the definition — it doesn't
+"override" a function, it silently redirects every internal caller as well.
+Verify a substitution took effect by checking behavior actually changed,
+not by assuming a plausible-looking test setup did what it was written to do.
+
+### Final verification (2026-08-30)
+  - cbd3/cbd2 output matches an independently-computed clean reference
+    exactly: 0/256 mismatches each (pc_test/debug17.c).
+  - g_c is no longer touched by gen_ep_poly (pc_test/debug42.c).
+  - Full k512_stream_enc/dec round trip: 256/256 bits (pc_test/debug8.c).
+  - Full KEM (valid + tampered): both correct (pc_test/debug14.c).
+  - 8 different messages, all pass reliably (pc_test/debug28.c).
+  - NW-1's timing-oracle proof re-run on top of this fix: unaffected,
+    25ms(branchy)/2ms(const-time) gap still holds in the call-count model.
+  - Compiles clean for atmega328p, no warnings.
+
+### HARDWARE-CONFIRMED (2026-08-30)
+Re-flashed K512_CPA_DIAG.ino (m=m_kem, coins=0x11, direct
+k512_stream_enc/k512_stream_dec, no KEM/FO wrapper) on the real UNO R3:
+  m match: PASS
+  bit agreement: 256/256
+Full CPA round trip with the zero-RAM CBD relocate fix in place is
+byte-exact on real silicon, closing NW-4 completely. All of NW-1 through
+NW-4 are now both fixed and hardware-confirmed; NW-5 remains a documented
+hardware ceiling (no code fix possible); NW-6 was a debugging-process
+lesson, already resolved. ML-KEM-512's new-work audit is complete.
+
+---
+
+## Problem NW-5 — No Secure Key Storage: sk Sits in Plaintext Flash (2026-08-29)
+
+### What it is
+Across every algorithm in this project (Phase 1 and Phase 2 alike), the
+secret key lives in PROGMEM — plain, unencrypted flash memory, readable by
+anyone who can get the bytes off the chip. This is a genuinely different
+kind of problem from everything else logged so far: it is not "does the
+math fit," it is "even correct, constant-time math on this chip is not
+enough to make a secure IoT device," because the chip itself has no place
+to put a secret that isn't just... there, in the open.
+
+### Why this is real, not made up (and why phrasing matters — verify before deploying)
+The ATmega328P supports lock bits (BLB0/BLB1, LB1/LB2) that CAN restrict SPI
+programming readback, but on a stock Arduino UNO these ship UNPROGRAMMED
+(0xFF = no restriction) — the Arduino bootloader and IDE upload flow do not
+set them. This is standard, well-documented AVR behaviour, not something
+observed in THIS project's own testing; readers deploying for real should
+confirm the exact lock-bit state of their own board with
+`avrdude -c arduino -p atmega328p -U lock:r:-:h` rather than take this as a
+tested claim. Even where lock bits ARE set, published results exist showing
+AVR lock-bit protection is bypassable via power/voltage glitching during
+the read operation — physical-access attacks that no amount of correct,
+constant-time crypto code defends against, because the defense would have
+to live in hardware (a real secure element) the UNO does not have.
+
+### Why it matters for THIS project's real goal
+The project's stated goal is "make PQC practical for tiny devices" — not
+just "make the math run." A chip that runs mathematically perfect,
+side-channel-resistant Kyber but stores its long-term secret key in the
+open is not a secure device; it is a demonstration that the CRYPTO
+algorithm fits, with the actual security boundary (key storage) punted
+outside the demo entirely. This is the honest state of EVERY algorithm in
+the comparison table so far, and belongs in it: a column for "key storage
+protection: none (stock UNO)" is as real a finding as timing or RAM.
+
+### What would actually fix it (not attempted — out of scope for a UNO)
+A real fix needs hardware the UNO does not have: a secure element (e.g.
+ATECC608A, already flagged as the RNG fix in Problem 2) or a bigger MCU
+with a documented, audited secure-boot/readout-protection story (e.g.
+Cortex-M with a TrustZone-style enclave). This is worth stating plainly as
+a LIMIT of "PQC on Arduino UNO," not a bug to be patched in software — no
+software change on this exact chip closes this gap.
+
+### Status
+Documented. No code change (there is none possible on this hardware). This
+is the honest ceiling on "how secure can a UNO ever be," independent of how
+good the crypto code gets.
+
+---
+
+## Problem NW-6 — Diagnostic Wrapper Functions Overflowed the Stack, Not the Crypto (2026-08-30)
+
+### What happened
+Confirming NW-1/NW-2/NW-3 on hardware took five sketch iterations. The
+first two diagnostics (K512_ARITH_DIAG, K512_CPA_DIAG) passed cleanly on
+real hardware -- proving mont_red/fqmul/barr_red/to_pos/ntt_fwd bit-exact,
+and the full CPA enc/dec round trip 256/256 bits, i.e. the NW-2/NW-3 fixes
+genuinely work on real AVR. But K512_TIMING_LEAK.ino then reported ret=1
+(FAIL) for a demonstrably valid ciphertext, and a follow-up diagnostic
+(K512_KEM_DIAG with an added real-function comparison block) outright
+crash-looped mid-print.
+
+### Root cause
+Not a crypto bug. K512_TIMING_LEAK.ino's own `reencrypt()` helper had a
+local `uint8_t m[32]` that added 32B of stack depth on top of the crypto
+library's own peak, on a board already at only 228B of free stack (per the
+IDE's own report). That was enough to tip a call chain that fits without
+the wrapper into one that silently corrupts data with it -- same failure
+class as this project's own Problem Phase2-C/2-I: AVR has no memory
+protection, so a stack overflow does not error, it just produces a
+consistent-looking but WRONG result. K512_KEM_DIAG's crash was the same
+mechanism taken further (8 simultaneous 32B locals in one flat setup()).
+
+### How it was isolated
+Manually replicating k512_kem_dec()'s internals directly in a diagnostic
+(K512_KEM_DIAG, first version) gave the CORRECT result end to end
+(m_prime==m, r_prime==r, K_prime==K_enc, diff=0) -- proving the crypto
+itself was fine and narrowing the difference to the diagnostic scaffolding,
+not the algorithm.
+
+### Fix
+Rewrote K512_TIMING_LEAK.ino with NO wrapper functions: inlined every step
+directly in setup(), and reused the g_K2 global as scratch for the
+plaintext message before each decrypt call overwrites it anyway -- the
+exact same buffer-reuse trick Method 5's own proven .ino already uses.
+Zero new stack cost.
+
+### Result -- CONFIRMED ON HARDWARE (2026-08-30)
+  branchy dec, ct VALID       1025 ms   ret=0  K match=PASS
+  branchy dec, ct TAMPERED    1050 ms   ret=1  K differs=PASS
+  >>> branchy leak gap: 25 ms                    <- the timing oracle, measured
+  const-time dec, ct VALID    1047 ms   ret=0  K match=PASS
+  const-time dec, ct TAMPERED 1049 ms   ret=1  K differs=PASS
+  >>> const-time gap: 2 ms                       <- leak closed, within jitter
+This closes NW-1 (timing oracle: found, fixed, PC-proven, NOW hardware-
+proven at 25ms -> 2ms) and confirms NW-2 and NW-3's fixes hold on real
+silicon, not just on PC.
+
+### Lesson
+A test harness competes for the SAME tight stack budget as the code it is
+testing. On a 2KB device, a "just add a convenience wrapper / print more
+state" instinct while debugging is itself a risk, not a neutral act --
+verify the harness's OWN stack cost, not just the code under test, before
+trusting a result that says FAIL. This is Problem Phase2-I's lesson
+recurring one level up, in the debugging process instead of the product.
+
+---
+
+## Backport — NW-2 and NW-3 Fixes Applied to Phase 1's Method 5 (2026-08-30)
+
+User instruction: backport the two correctness fixes into
+claude work/method5_kyber512_kem/k512_kem.c (the original, "DONE" Phase 1
+file). Applied both, unchanged in substance from the new-work versions:
+  - barr_red(): (1<<25) -> ((int32_t)1<<25)   (Problem NW-3)
+  - poly_tomsg(): map to [0,q) before the uint16_t cast   (Problem NW-2)
+NW-1 (the timing-oracle fix, k512_kem_dec_ct) was deliberately NOT
+backported — Method 5's original k512_kem_dec is the intentional "before"
+baseline this new-work track measured against (25ms leak -> 2ms after the
+fix); replacing it here would erase that baseline.
+
+Verified: compiles clean for atmega328p (no shift-overflow warning), and a
+PC round-trip harness run directly against THIS file (not the new-work
+copy) gives valid ret=0/K match=PASS, tampered ret=1/K differs=PASS.
+
+Phase 1's Method 5 is therefore now believed CORRECT (matches new-work's
+hardware-confirmed fixes exactly) but this has only been PC-verified for
+the patched file itself — not re-run on hardware. The original hardware
+"ALL PASS" claim from 2026-06-25 predates both fixes and should no longer
+be trusted as evidence of correct arithmetic; new-work's K512_ARITH_DIAG /
+K512_CPA_DIAG hardware runs (2026-08-30, same fixes, different file) are
+the real evidence these two bugs are gone on real silicon.
+
+---
+
+## Port — NW-1/3/4 Fixes Applied to Method 5, ML-KEM-768, ML-KEM-1024 (2026-12-04)
+
+Problem: the August audit left Method 5 with NW-1 and NW-4, and ML-KEM-768
+and 1024 with NW-1, NW-3 and NW-4.
+
+Why it stayed hidden: the sketches compare K_enc with K_dec. K depends only
+on m and H(pk), and decryption tolerated the wrong ciphertext, so "ALL PASS"
+did not show that the ciphertext was correct.
+
+Measured with NIST ACVP vectors, real AVR binaries, in an emulator
+(claude work/tools/mlkem_nist_test, "node run.js 25"):
+                       before        after
+  ENC ciphertext       0/25          25/25      (each of 512/768/1024)
+  ENC shared key       25/25         25/25
+  DEC valid ct         0/5           5/5
+  DEC modified ct      0/5           0/5        (Problem NW-7)
+Timing, same key, valid vs 1-bit-tampered ct: at most 308 cycles apart.
+NOT yet run on a real UNO (see claude work/HARDWARE_CHECK_mlkem_fixes.txt).
+The unfixed originals are in claude work/tools/mlkem_nist_test/orig.
+
+## Problem NW-7 — Rejection Key Is Not the FIPS 203 One (2026-12-04) — OPEN
+
+We output SHA3-256(z) for a rejected ciphertext. FIPS 203 requires
+SHAKE256(z || c). Confirmed on ACVP vectors for all three sizes.
+Why: rejection_key() absorbs only z and never reads c.
+Effect: not interoperable on rejection, and every tampered ciphertext gives
+the SAME key under one secret key, unlike the standard.
+Fix needs incremental SHAKE256 over c (c is in EEPROM, RAM, or on the PC).
+
+## Problem NW-8 — Compression Uses Software Division (2026-12-04) — OPEN
+
+compress_u / compress_v divide secret-dependent values by q. AVR has no
+divide instruction and calls __udivmodsi4, whose time depends on the data
+(the same class of issue as KyberSlash). It is the likely source of the
+remaining variation of up to 308 cycles (not isolated). No attack was
+attempted. Likely fix: multiply-and-shift instead of "/ q".
+
+## Update 2026-12-04 — NW-7 FIXED, NW-8 FIXED (emulator only, not on a UNO)
+
+NW-7: rejection_key() now computes SHAKE256(z || c), XORing bytes straight
+into the keccak state (no new buffer). 1024 needs a third pass of c over
+serial. ACVP: all 10 decapsulation vectors per size now match.
+Cost: about 0.10 s (512), 0.20 s (768), 0.28 s (1024, without serial time).
+
+NW-8: "/ q" replaced by multiply-and-shift. Checked equal to the division
+for all 3329 inputs. __udivmodsi4 varied between messages before, not after.
+
+CORRECTION: division was NOT the main source of the timing variation, and
+"at most 308 cycles" was too narrow (1-bit flips of one message). Over 16
+messages under one key the spread is about 1300-2300 cycles, before and
+after NW-8. Sources are NW-9 and NW-10 ("node run.js where").
+
+## Problem NW-9 — poly_frommsg Branches on Secret Message Bits (2026-12-04) — OPEN
+
+"bit ? (q+1)/2 : 0" compiles to a branch, so time depends on the decrypted
+message. Likely fix: mask, e.g. (int16_t)(-(int16_t)bit) & ((q+1)/2),
+then check the compiled code again.
+
+## Problem NW-10 — 16x16 Multiply Helper Is Not Constant-Time (2026-12-04) — OPEN
+
+avr-gcc's __mulhisi3 corrects for negative operands with skip/branch, so
+time depends on the sign of (possibly secret) values. It is the multiply
+helper for signed 16x16->32 products such as fqmul. Likely fix: branch-free
+inline assembly (muls/mulsu). No attack was attempted for NW-9 or NW-10.
+
+## Update 2026-12-04 — NW-9 FIXED, NW-10 FIXED (emulator only, not on a UNO)
+
+NW-9: poly_frommsg builds a 0x0000/0xFFFF mask from each bit, no branch.
+NW-10: new mul16() (branch-free muls/mulsu assembly, AVR201) replaces every
+signed 16x16->32 multiply. __mulhisi3 is no longer linked into any sketch.
+
+Check ("node run.js where"): decapsulation, 3 keys, 12 messages each, valid
+and tampered. Cycle spread per key = 0 and no instruction ran a different
+number of times, for 512, 768 and 1024. ACVP still all pass.
+Limits: emulator cycle model, not a UNO. Interrupts add jitter on real
+hardware. Encapsulation timing was not tested. Power/EM leakage is not
+addressed. The new-work copy of 512 does NOT have NW-7..NW-10.
+
+## Problem NW-11 — Method 5 (512) Fails on the Real UNO (2026-12-05) — OPEN
+
+768 and 1024 pass on hardware. Method 5 prints SOME TESTS FAILED, although
+its tampered-ciphertext key matches the expected value exactly.
+Suspected, NOT confirmed: stack overflow. The emulator measures 222 B of
+stack for the 512 KEM alone; the sketch leaves 224 B for the stack, and it
+also needs room for setup() and interrupts. The earlier note "stack about
+unchanged" compared old vs new, never against what the sketch has free.
+Needed: the top half of the Serial output (K_enc, K_dec, FO line, K match).
+
+### NW-11 resolved in simulation (2026-12-05), board re-run pending
+CONFIRMED stack overflow. "node sim_sketch.js" runs the real sketch binary
+and printed the same wrong K_dec as the board, with stack 71 B past the end.
+The pre-fix code also overflowed (76 B) but passed by luck: the damage
+landed somewhere harmless. So the bug is older than today's fixes.
+Why: 512 used the old fips202.c (large stack) and kept m', r' on the stack.
+Fix: use 768's low-stack fips202.c/.h; m', r', coins moved to fixed buffers.
+Result: ALL PASS in simulation, 33 B stack spare without interrupts.
+Globals 1888 B (was 1824). Cost: dec about 1.29 s (was 1.14 s).
+Simulator check: it reports 80 B peak for the 768 sketch, same as the board.
+Lesson: compare measured stack depth with the sketch's free RAM, every time.
+CLOSED on real UNO (2026-12-05): ALL PASS, enc 1047 ms, dec 1298 / 1297 ms.
+
+## Problem NW-12 — PQC-Restore (WP0-WP5) Had the Old Faults and Overflowed (2026-12-05)
+
+new-work/02-PQC-Restore used a 512 core without NW-7..NW-11. In the
+simulator the OLD WP1_PROFILE and WP3_CKPT_DEMO overflowed the stack
+(-16 B, -12 B), and WP5's resumable encapsulation overflowed too (-12 B).
+Their earlier hardware results came from builds with this fault.
+FIX: fixed core + low-stack SHA-3 copied into every folder there (backup:
+new-work/_backup_02-PQC-Restore_before_NW7-11). fips202.h had duplicate
+declarations that broke C++ builds. resumable_enc_body.h now uses the
+caller's m buffer (OVERWRITTEN on resume) and g_kem_tmp for the coins.
+After: spare stack WP1 35 B, WP3 62 B, WP4 114 B, WP5 check 48 B (without
+interrupts). WP5 resume check: same K and ct after stopping at rows 0,1,2
+(pc_test/avr_resume_check). Emulator only. WP1/WP4 timings and WP1's
+phase-by-phase copy of decapsulation are now STALE and need redoing.
+folder 01-timing-leak-and-key-storage was left unchanged (historical).
+
+## FIPS 203 / side-channel work started (2026-12-05)
+See new-work/03-FIPS203-and-side-channel/README.txt for the gap list.
+Biggest blocker: the UNO has no approved random generator, so a bare UNO
+cannot be FIPS 203 compliant. No power/EM or fault protection exists.
+
+
+==================================================================
+ML-KEM-512 on-chip key generation (2026-12-05)
+==================================================================
+
+Problem KG-1: the keys do not fit.
+  Public key ek = 800 B, secret key dk = 1632 B, EEPROM = 1024 B.
+  WHY: 2 secret polys + 2 public polys of 384 B each, plus hashes and seeds.
+  Done: ek is written to EEPROM, the secret stays as the 32-byte seed d and
+  s is recomputed from it when needed. (dk as stored bytes never exists.)
+
+Problem KG-2: decapsulation with chip-made keys is NOT possible yet.
+  ek (800 B) + ciphertext (768 B) = 1568 B > 1024 B EEPROM.
+  WHY: decapsulation re-encrypts, so it needs the public key and the
+  ciphertext at the same time. The old sketches kept the keys in flash,
+  but flash is written by the PC, not by the running sketch.
+  OPEN.
+
+Problem KG-3: no random numbers.
+  WHY: the ATmega328P has no hardware random generator. The seed in the
+  sketch is a public NIST test value, so these keys are not secret.
+  OPEN (needs extra hardware or an external entropy source).
+
+Problem KG-4: where to keep the seed (d, and z for decapsulation).
+  WHY: only EEPROM/flash survive power-off and both can be read out
+  (same ceiling as NW-5). The sketch does not store the seed at all.
+  OPEN.
+
+Problem KG-5: EEPROM wear.
+  WHY: each new key writes up to 832 bytes; a cell is rated for about
+  100,000 writes. Fine for rare key generation, not for a new key every
+  few seconds.
+
+
+==================================================================
+ML-KEM-512 decapsulation from the seed (2026-12-05)
+==================================================================
+
+Problem KG-2 (public key and ciphertext do not fit together): SOLVED in
+emulator. The public key is not needed. Because t = A*s + e,
+    t . r = s . (A' r) + e . r
+and every term on the right can be built from the seed in the same 3
+buffers. The ciphertext stays in EEPROM; only rho and H(ek) are kept.
+
+Problem SD-1: RAM. First build passed with only 25 B of stack untouched,
+before interrupts. WHY: extra 32 B seeds on top of 1536 B of polynomials.
+Fix: read rho from EEPROM instead of keeping it in RAM. Now 57 B. Still
+the tightest margin of the ML-KEM-512 sketches.
+
+Problem SD-2: speed. About 40.8 million cycles (~2.6 s predicted), about
+twice the stored-key version. WHY: the matrix and noise polynomials are
+regenerated many times instead of being stored.
+
+Problem SD-3: rho and H(ek) in EEPROM are trusted. WHY: checking them means
+rebuilding the whole public key. If they are changed, a valid ciphertext
+gets the reject key. The FIPS 203 decapsulation-key hash check is not done.
+OPEN.
+
+2026-12-05 update: KG-2 confirmed solved on the real UNO (decaps 2565 ms).
+
+
+==================================================================
+Randomness on the UNO (2026-12-06)
+==================================================================
+
+Problem RNG-1: no hardware random generator on the ATmega328P.
+  So noise must be harvested and then MEASURED. Three candidates: watchdog
+  jitter, floating pin A0, internal temperature sensor. Not measured yet.
+
+Problem RNG-2: random-looking is not random. A counter has perfectly even
+  byte frequencies. So more than one test is needed, and every estimate we
+  can make is only an UPPER limit (2 of the 10 SP 800-90B estimators).
+
+Problem RNG-3: an attacker can influence some sources (floating pin picks up
+  outside signals; temperature and voltage change the others). A lab
+  measurement on a desk does not prove anything about a hostile place.
+
+Problem RNG-4: restart behaviour. A source can look good in one long run and
+  still repeat after every power-up. Not tested yet. OPEN.
+
+2026-12-06 RNG results (real UNO):
+  Pin A0: 1.5-3.1 bits of 8, strongly correlated, and open to outside signals.
+  Temperature sensor: 3 values only, useless.
+  Watchdog: looked almost perfect (7.21 of reference 7.28) BUT that was
+  misleading. Neighbouring samples differ by one watchdog period plus a
+  small jitter; on the differences the estimate falls to about 5.2 bits.
+  WHY: bit-by-bit and byte-frequency tests cannot see a hidden "previous
+  value + step" structure. Lesson: look at the physics, not only the score.
+  RNG-4 (restart behaviour) still being measured.
+
+RNG-4 result (2026-12-07): restart repetition NOT seen after 200 resets. Still open: full power-off, attacker influence (RNG-3), temperature/voltage dependence of the watchdog period.
+
+
+==================================================================
+ML-DSA-44 feasibility (2026-12-07)
+==================================================================
+
+## Problem Phase2-L — ML-DSA-44: The Chip Has Room For Two Polynomials (2026-12-07)
+
+STATUS: PAPER STUDY (see "claude work/ML-DSA-44/FEASIBILITY.txt"). Not run on hardware.
+
+### The wall
+One ML-DSA polynomial = 256 coefficients of 23 bits = 1024 B as int32 (768 B packed).
+The UNO has 2048 B. The reference code keeps 10+ polynomials alive. Smallest
+design found (verify, one matrix row at a time): full accumulator + half-size NTT
+scratch + Keccak ~= 1.8-1.9 KB packed, ~2.1 KB as int32 (does NOT fit).
+
+### Why it happens
+Lattice signatures work on whole vectors of polynomials (k=l=4 -> 8 polys for
+A*y alone). Kyber-512 coefficients are 12 bits; Dilithium's are 23 bits, so
+every poly is ~2x bigger AND the vectors are the same length.
+
+### Other findings
+ - Flash is NOT the wall: sig (2420 B) fits next to the code, so on-chip VERIFY
+   is possible (unlike SLH-DSA-128f, Phase2-K).
+ - Signing needs A*y twice per attempt (c~ first, checks second) because w
+   (4 polys) cannot be stored; z cannot be emitted until all checks pass.
+ - AVR has no 32x32 multiplier; Montgomery 32x32->64 goes through libgcc.
+ - ESTIMATE ONLY: verify ~3-7 s, sign ~35-70 s. Awaiting BENCH_NTT hardware numbers.
+ - Found: ML-KEM-768 fips202.h declares functions twice (breaks C++ include).
+   Fixed only in the ML-DSA-44 copy.
+
+### Result Phase2-L (BENCH_NTT, real UNO R3, 2026-12-07)
+  montmul 38.97 us | NTT 45.95 ms | invNTT 45.60 ms | Keccak-f 26.90 ms
+  free RAM 116 B with 1704 B of globals (core+Serial+setup stack ~228 B).
+  PREDICTION VS REALITY: I guessed NTT 100-200 ms (real 46 ms: guess too
+  pessimistic) and Keccak 12-25 ms (real 26.9 ms: guess too optimistic).
+  Re-priced: verify ~4-5 s, sign ~1 min. KECCAK is the bottleneck, not the NTT.
+  RAM margin of the verify design is now ~0 (+-150 B): ~130 B of the 228 B is
+  Arduino Serial buffers. RAM stays the make-or-break problem.
+
+### Phase2-L addendum — RAM_PROBE built (2026-12-07, awaiting hardware)
+ - MY DESIGN MISTAKE: paper design counted ONE Keccak state; verify needs two
+   (matrix stream + running hash of mu||w1 that survives all rows). +200 B.
+   Mitigation: one shared 48 B Keccak scratch for both states.
+ - Linked IDE-identical image: globals 1826 B, stack room 222 B, flash 8730 B.
+ - Raw UART instead of Serial frees ~220 B (the Arduino core now costs 9 B).
+ - PC gcc broken only from Git Bash/PowerShell: Anaconda's old libzstd/zlib1 on
+   PATH shadow MSYS2's (cc1.exe exit 0xC0000139). Not an MSYS2 fault.
+ - Arduino IDE compiles every .c in a sketch folder: pc_test.c (has main) must
+   live OUTSIDE the sketch folder.
+ - Prediction (written before the run): stack peak 100-150 B, margin 70-120 B,
+   FULL ROW ~1 s.
+
+### Result Phase2-L (RAM_PROBE, real UNO R3, 2026-12-07)
+  globals 1826 B, room 222 B. Stack peak 63-86 B, worst margin 135 B (COMFORTABLE).
+  KECCAK 28 ms | NTT 2xhalf 61 ms | MULACC 93 ms | INVNTT(packed) 47 ms | FULL ROW 946 ms.
+  PREDICTION VS REALITY: stack predicted 100-150 B (real 63-86: better, LTO merged
+  frames); FULL ROW predicted 900-1100 ms (real 946: on target); packed invNTT
+  predicted 75 ms (real 47 = same as unpacked: packing is free).
+  The RAM wall for ML-DSA-44 VERIFY is cleared on hardware: the matrix-row loop fits.
+  Open: sparse c*t1*2^13, UseHint/w1 hashing, and FIPS 204 byte-exactness (PC step).

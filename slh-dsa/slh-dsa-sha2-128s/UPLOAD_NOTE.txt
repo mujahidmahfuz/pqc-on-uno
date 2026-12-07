@@ -1,0 +1,89 @@
+SLH-DSA-SHA2-128s — ARDUINO UPLOAD NOTE  (rev 2, 2026-07-15)
+========================================
+This one is SELF-CONTAINED: no PC relay, just the Serial Monitor. (Unlike
+ML-KEM-1024, the signature never leaves the chip.)
+
+WHAT CHANGED SINCE THE LAST RUN (rev 1 crash-looped: "=== SL=== SL")
+--------------------------------------------------------------------
+Rev 1 overflowed the stack and reset in a loop before the banner finished. The
+IDE's "leaving 1624 bytes for local variables" only counts GLOBALS — it never
+measured the call stack, which peaked ~2000-2100 B against 1624 B free.
+Fixed by streaming the signature 16 bytes at a time instead of buffering a whole
+704 B hypertree layer, folding the FORS roots into their hash as they appear,
+storing WOTS nibbles in bytes instead of uint32_t, and keeping fors_stream in its
+own frame (noinline) so its buffers die before the hypertree phase starts.
+Measured peaks now ~1471 B (verify) and ~1481 B (sign) vs 1605 B free.
+Full write-up: problem_faced.txt, Problem Phase2-I.
+
+The crypto itself did NOT change: the PC harness still shows the on-chip code
+producing a byte-identical signature to the reference implementation.
+
+WHAT TO UPLOAD
+--------------
+  Open the sketch folder:  claude work/SLH-DSA-128s/SLH_DSA_128s/
+  Open  SLH_DSA_128s.ino   in the Arduino IDE (it pulls in all the .c/.h beside it).
+  Board: Arduino UNO.  Select the right Port.
+  Upload.
+
+  Expected compile summary (roughly):
+    Sketch uses ~27786 bytes (86%) of program storage space.
+    Global variables use ~443 bytes (21%) of dynamic memory, leaving ~1605 bytes.
+
+WHAT TO WATCH (Serial Monitor @ 115200 baud)
+--------------------------------------------
+You should see, in order:
+  === SLH-DSA-SHA2-128s (SPHINCS+, FIPS 205) on UNO R3 ===
+  pk=32B sk=64B sig=7856B
+  [VERIFY] checking the signature in flash...
+  [VERIFY] ret=1 (1=ok)  ms=<a few seconds>
+  [VERIFY] PASS
+  [VERIFY] peak stack=<number>B  untouched margin=<number>B
+  [SIGN] signing (streams sig -> rolling SHA-256)...
+  [SIGN] this takes minutes, please wait.
+  ...(long pause — signing is slow, this is expected)...
+  [SIGN] emitted 7856B  ms=<probably tens of thousands to a few hundred thousand>
+  [SIGN] got dg: EAB77239....
+  [SIGN] exp dg: EAB77239FBDCF22FCD3C51A66724D166FCC43F166E2B438443381AB9BA6D2310
+  [SIGN] PASS (signature digest matches)
+  [SIGN] peak stack=<number>B  untouched margin=<number>B
+  === ALL PASS ===
+
+THE NEW "peak stack" / "untouched margin" LINES — PLEASE REPORT THESE
+---------------------------------------------------------------------
+At boot the sketch paints all free RAM with 0xC5, then counts how much paint
+survived. That is a REAL measurement of the deepest the stack ever went, not an
+estimate.
+  peak stack       = high-water mark, in bytes.
+  untouched margin = RAM never touched by anything. This is the safety cushion.
+
+  Predicted: peak stack ~1471 (verify) / ~1481 (sign), margin ~130 B.
+  margin > 100 B  -> comfortable.
+  margin < 50 B   -> too close; tell me and I will trim further.
+  margin == 0     -> it overflowed again; the numbers before it are unreliable.
+
+WHAT WE ARE CHECKING
+--------------------
+  VERIFY: the chip recomputes the hypertree root from a known-good signature
+          stored in flash and compares to the public key. ret=1 = valid.
+  SIGN:   the chip produces the full 7856-byte signature, hashing it on the fly;
+          the SHA-256 of what it produced must equal the expected digest above.
+          (Sign is deterministic, so it must match exactly.)
+
+PLEASE COPY BACK INTO THIS NOTE
+-------------------------------
+  1. The compile summary line: "Sketch uses ... program storage" and
+     "Global variables use ... dynamic memory, leaving ... for local variables."
+  2. The full Serial Monitor output above — especially the two ms timings, the
+     two peak-stack lines, the two digest lines, and the PASS/FAIL lines.
+
+IF IT MISBEHAVES
+----------------
+  - Truncated banner repeating forever (like "=== SL=== SL"): stack overflow
+    again. Tell me exactly which characters repeat and where it stopped.
+  - It reaches [VERIFY] PASS but dies during SIGN: sign is the deeper of the two
+    paths; report the [VERIFY] margin line, which tells us how much we were off.
+  - Compile error: paste it verbatim; the core is PC-validated, so any error is
+    likely an AVR/Arduino-specific include or type quirk we fix quickly.
+
+--- OUTPUT (paste below) ---
+

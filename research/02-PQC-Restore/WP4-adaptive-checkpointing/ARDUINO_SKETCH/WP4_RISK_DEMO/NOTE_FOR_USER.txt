@@ -1,0 +1,28 @@
+WHAT TO UPLOAD
+---------------
+Open WP4_RISK_DEMO.ino in the Arduino IDE with the UNO connected, upload
+it, and open Serial Monitor at 9600 baud.
+
+WHAT THIS TESTS
+---------------
+The self-learned, on-device failure-rate estimator from the WP4
+extension (WP4_ENERGY_AND_RISK_EXTENSION.md, Part B) -- running its real
+integer arithmetic and EEPROM bookkeeping on the real chip, using a
+simulated operating history (see the sketch's own header comment for why
+it's simulated rather than requiring dozens of real physical resets).
+
+WHAT TO CHECK / COPY BACK
+---------------
+Please copy back the entire output. In particular:
+  - Scenario 1 (~15% simulated interruption rate): both "row1"/"row2"
+    lines should say "worth it: NO", and the long-op stand-in line
+    should already say "worth it: YES".
+  - Scenario 2 (100% simulated interruption rate, the worst case
+    possible): row1/row2 should STILL say "worth it: NO" -- this is not
+    a bug, it is the paper finding (WP4_ENERGY_AND_RISK_EXTENSION.md
+    Section B.4) confirmed running on the real chip: for an operation as
+    short as ML-KEM-512 encapsulation, no observed failure rate, however
+    bad, makes the row checkpoints expected-value worthwhile.
+  - This is a genuinely counter-intuitive result to see printed on a
+    real board, so if it looks "wrong" at first glance, that's expected
+    -- it's the whole point of this demo.

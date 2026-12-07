@@ -1,0 +1,81 @@
+Raw Serial Monitor output, WP1_PROFILE.ino, real Arduino UNO R3, 2026-08-31.
+Baud 9600. Captured verbatim from the user's two paste messages (header
+through E15 in the first partial paste's context, full E1-E18/D1-D11 in the
+complete paste). See WP1_FINDINGS.md in this folder for the analysis.
+
+=== WP1: ML-KEM-512 execution profile (real UNO R3) ===
+phase	us	keccak calls	stack high-water so far
+
+--- static sizes (compile-time facts, not measured here) ---
+pk 800B (PROGMEM) / sk 768B (PROGMEM) / ct 768B (EEPROM) / K,r,m,H(pk) 32B each
+g_a+g_b+g_c working set: 1536 B (BSS, always resident)
+
+E1  g_hash(m,H(pk))->K,r    21968 us    keccak+=1    stack_hwm=177
+E2  gen_matrix_poly(row i, col j)    67956 us    keccak+=3    stack_hwm=177
+E3  gen_sp_poly(sp_j)    48232 us    keccak+=2    stack_hwm=183
+E4  ntt_fwd+reduce(sp_j)    15724 us    keccak+=0    stack_hwm=183
+E5  basemul_acc(u_i += A.sp_j)    6072 us    keccak+=0    stack_hwm=183
+E2  gen_matrix_poly(row i, col j)    67940 us    keccak+=3    stack_hwm=183
+E3  gen_sp_poly(sp_j)    48236 us    keccak+=2    stack_hwm=183
+E4  ntt_fwd+reduce(sp_j)    15720 us    keccak+=0    stack_hwm=183
+E5  basemul_acc(u_i += A.sp_j)    6068 us    keccak+=0    stack_hwm=183
+E6  reduce+ntt_inv(u_i)    32712 us    keccak+=0    stack_hwm=183
+E7  gen_ep_poly(ep_i)    25372 us    keccak+=1    stack_hwm=183
+E8  add ep_i + reduce    4456 us    keccak+=0    stack_hwm=183
+E9  compress_u -> EEPROM    12508 us    keccak+=0    stack_hwm=183
+E2  gen_matrix_poly(row i, col j)    67952 us    keccak+=3    stack_hwm=183
+E3  gen_sp_poly(sp_j)    48236 us    keccak+=2    stack_hwm=183
+E4  ntt_fwd+reduce(sp_j)    15728 us    keccak+=0    stack_hwm=183
+E5  basemul_acc(u_i += A.sp_j)    6072 us    keccak+=0    stack_hwm=183
+E2  gen_matrix_poly(row i, col j)    67984 us    keccak+=3    stack_hwm=183
+E3  gen_sp_poly(sp_j)    48232 us    keccak+=2    stack_hwm=183
+E4  ntt_fwd+reduce(sp_j)    15716 us    keccak+=0    stack_hwm=183
+E5  basemul_acc(u_i += A.sp_j)    6064 us    keccak+=0    stack_hwm=183
+E6  reduce+ntt_inv(u_i)    32700 us    keccak+=0    stack_hwm=183
+E7  gen_ep_poly(ep_i)    25372 us    keccak+=1    stack_hwm=183
+E8  add ep_i + reduce    4464 us    keccak+=0    stack_hwm=183
+E9  compress_u -> EEPROM    389128 us    keccak+=0    stack_hwm=183
+E10 poly_from_pgm(pk_j)    572 us    keccak+=0    stack_hwm=183
+E11 gen_sp_poly(sp_j, reused)    48232 us    keccak+=2    stack_hwm=183
+E12 ntt_fwd+reduce(sp_j)    15720 us    keccak+=0    stack_hwm=183
+E13 basemul_acc(v += pk_j.sp_j)    6072 us    keccak+=0    stack_hwm=183
+E10 poly_from_pgm(pk_j)    564 us    keccak+=0    stack_hwm=183
+E11 gen_sp_poly(sp_j, reused)    48232 us    keccak+=2    stack_hwm=183
+E12 ntt_fwd+reduce(sp_j)    15716 us    keccak+=0    stack_hwm=183
+E13 basemul_acc(v += pk_j.sp_j)    6068 us    keccak+=0    stack_hwm=183
+E14 reduce+ntt_inv(v)    32704 us    keccak+=0    stack_hwm=183
+E15 gen_ep_poly(epp)    25368 us    keccak+=1    stack_hwm=183
+E16 add epp    504 us    keccak+=0    stack_hwm=183
+E17 frommsg(m) + add + reduce    5096 us    keccak+=0    stack_hwm=183
+E18 compress_v -> EEPROM    410972 us    keccak+=0    stack_hwm=183
+
+>>> ENC total: 3033724 us
+
+D1  decomp_u_eeprom(u_i)    2768 us    keccak+=0    stack_hwm=183
+D2  ntt_fwd+reduce(u_i)    15656 us    keccak+=0    stack_hwm=183
+D3  poly_from_pgm(sk_i)    560 us    keccak+=0    stack_hwm=183
+D4  basemul_acc(sk_i.u_i)    6072 us    keccak+=0    stack_hwm=183
+D1  decomp_u_eeprom(u_i)    2764 us    keccak+=0    stack_hwm=183
+D2  ntt_fwd+reduce(u_i)    15676 us    keccak+=0    stack_hwm=183
+D3  poly_from_pgm(sk_i)    564 us    keccak+=0    stack_hwm=183
+D4  basemul_acc(sk_i.u_i)    6072 us    keccak+=0    stack_hwm=183
+D5  reduce+ntt_inv    32700 us    keccak+=0    stack_hwm=183
+D6  decomp_v_eeprom(v)    1076 us    keccak+=0    stack_hwm=183
+D7  v - sk.u + reduce    4440 us    keccak+=0    stack_hwm=183
+D8  poly_tomsg -> m'    5024 us    keccak+=0    stack_hwm=183
+D9  g_hash(m',H(pk)) -> K',r'    21964 us    keccak+=1    stack_hwm=183
+D10 k512_stream_enc_verify (mirrors E2..E18)    911736 us    keccak+=27    stack_hwm=183
+D11 constant-time output select    24 us    keccak+=0    stack_hwm=183
+K match: PASS
+
+>>> DEC total: 1783292 us
+
+>>> OVERALL peak stack high-water mark: 183 B
+>>> free RAM above BSS at boot (paint start point): 183
+
+=== done ===
+
+Compiler report (Arduino IDE):
+Sketch uses 13930 bytes (43%) of program storage space. Maximum is 32256 bytes.
+Global variables use 1864 bytes (91%) of dynamic memory, leaving 184 bytes for local variables. Maximum is 2048 bytes.
+Low memory available, stability problems may occur.

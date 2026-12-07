@@ -1,0 +1,23 @@
+# build output and binaries (rebuildable; never commit)
+build/
+*.elf
+*.o
+*.obj
+*.a
+*.hex
+*.exe
+*.pyc
+__pycache__/
+
+# logs and scratch
+*.log
+*.tmp
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# node
+node_modules/

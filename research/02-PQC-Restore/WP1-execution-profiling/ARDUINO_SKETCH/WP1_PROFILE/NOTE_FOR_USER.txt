@@ -1,0 +1,41 @@
+WHAT TO UPLOAD
+---------------
+Open WP1_PROFILE.ino in the Arduino IDE with the UNO connected, and upload
+it. (FakeArduino.h in this folder is NOT used by the real IDE build -- it
+was only for an offline compile check on this machine; the IDE will ignore
+it or you can delete it, either is fine.)
+
+Before uploading, please note down what the IDE prints after compiling:
+  "Sketch uses ... bytes (..%) of program storage space"
+  "Global variables use ... bytes (..%) of dynamic memory, leaving ... bytes
+   for local variables"
+That second number (bytes left for local variables) is worth telling me
+even before you flash -- if it's under about 100B, say so, since that is
+this project's known danger zone for stack overflow on this board.
+
+WHAT THIS TESTS
+---------------
+This is Work Package 1 of the PQC-Restore proposal: a detailed timing and
+resource profile of ML-KEM-512 running on your UNO, broken into about 29
+individual phases (matrix generation, noise sampling, NTT, multiply-
+accumulate, compression, hashing, etc.) instead of just one enc/dec number.
+
+WHAT TO CHECK / COPY BACK
+---------------
+Please open Serial Monitor at 9600 baud and copy back the ENTIRE output --
+it will be a long list of lines, one per phase, each like:
+
+  E4  ntt_fwd+reduce(sp_j)    1234 us    keccak+=0    stack_hwm=180
+
+Also check:
+  - The line "K match: PASS" near the end (confirms the crypto itself is
+    correct on your board, not just that the profiling ran).
+  - The two ">>> ENC total" / ">>> DEC total" lines.
+  - The final ">>> OVERALL peak stack high-water mark" line -- this is the
+    real, measured number (not an estimate) of how close this sketch came
+    to running out of memory.
+
+If it crashes, resets in a loop, or prints garbled/truncated text, copy
+back whatever DID print before that happened -- on this project that
+specific symptom has always meant a stack overflow, and knowing exactly
+which phase it got to tells us where.

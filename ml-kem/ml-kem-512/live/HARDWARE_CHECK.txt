@@ -1,0 +1,24 @@
+HARDWARE CHECK - ML-KEM-512 live exchange, UNO <-> PC (2026-12-05)
+==================================================================
+So far tested ONLY in the emulator.
+
+1. Upload ML_KEM_512_Live/ML_KEM_512_Live.ino
+2. CLOSE Serial Monitor (the script needs the port).
+3. In a terminal, inside "claude work/ML-KEM-512-live":
+       python live_exchange.py COM3
+   (needs pyserial; kyber-py is already in the vendor folder)
+
+Expect (takes about half a minute):
+   public key: 800 bytes, starts 4d950824ea67cef0
+   3 x honest  ... keys MATCH  bad=0 ... PASS
+   1 x tampered ... keys DIFFER bad=1 ... PASS
+   ALL PASS
+The K values are different on every run (the PC picks fresh randomness).
+About 2570 ms per round; untouched RAM about 40-70 B (a prediction).
+
+Each run writes EEPROM[0..767] about 5 times.
+
+RESULT:
+
+(2026-12-06, real UNO) ALL PASS. 3 honest rounds: keys MATCH (2565-2566 ms).
+Tampered round: rejected, keys DIFFER (2566 ms). Untouched RAM 68 B.

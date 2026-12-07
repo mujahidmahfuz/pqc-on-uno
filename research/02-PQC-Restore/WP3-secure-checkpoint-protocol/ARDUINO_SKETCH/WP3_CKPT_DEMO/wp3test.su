@@ -1,0 +1,29 @@
+k512_kem_body.h:119:16:int16_t fqmul(int16_t, int16_t)	6	static
+k512_kem_body.h:362:13:void gen_matrix_poly(uint8_t, uint8_t, const uint8_t*)	5	static
+k512_kem_body.h:545:13:void g_hash(const uint8_t*, const uint8_t*, uint8_t*, uint8_t*)	7	static
+k512_kem_body.h:564:13:void rejection_key(const uint8_t*, uint8_t*)	5	static
+checkpoint_body.h:55:13:void ckpt_mask_scratch(uint16_t)	3	static
+checkpoint_body.h:42:13:void ckpt_kdf_scratch(const uint8_t*, const char*)	3	static
+k512_kem_body.h:396:13:void gen_sp_poly(const uint8_t*, uint8_t)	14	static
+k512_kem_body.h:411:13:void gen_ep_poly(const uint8_t*, uint8_t)	8	static
+checkpoint_body.h:80:16:uint8_t ckpt_slot_check(const uint8_t*, int, uint16_t*, uint8_t*, uint8_t*)	38	static
+k512_kem_body.h:187:13:void poly_from_pgm(int16_t*, const uint8_t*)	3	static
+k512_kem_body.h:128:13:void ntt_fwd(int16_t*)	26	static
+k512_kem_body.h:164:13:void basemul_acc(int16_t*, const int16_t*, const int16_t*)	24	static
+k512_kem_body.h:143:13:void ntt_inv(int16_t*)	26	static
+k512_kem_body.h:197:13:void poly_frommsg(int16_t*, const uint8_t*)	4	static
+k512_kem_body.h:121:13:void poly_reduce(int16_t*)	8	static
+k512_kem_body.h:500:16:uint8_t k512_stream_enc_verify(const uint8_t*, const uint8_t*, const uint8_t*)	49	static
+k512_kem_body.h:429:6:void k512_ct_to_eeprom(const uint8_t*)	6	static
+k512_kem_body.h:438:6:void k512_stream_enc(const uint8_t*, const uint8_t*, const uint8_t*)	44	static
+k512_kem_body.h:478:6:void k512_stream_dec(const uint8_t*, uint8_t*)	19	static
+k512_kem_body.h:581:6:void k512_kem_enc(const uint8_t*, const uint8_t*, const uint8_t*, uint8_t*)	40	static
+k512_kem_body.h:605:9:uint8_t k512_kem_dec(const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, uint8_t*)	76	static
+k512_kem_body.h:660:9:uint8_t k512_kem_dec_ct(const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*, uint8_t*)	76	static
+checkpoint_body.h:112:6:void ckpt_save(const uint8_t*, uint8_t, uint8_t, const uint8_t*)	24	static
+checkpoint_body.h:158:9:uint8_t ckpt_load(const uint8_t*, uint16_t*, uint8_t*, uint8_t*, uint8_t*)	26	static
+checkpoint_body.h:186:6:void ckpt_clear()	2	static
+wp3test.cpp:38:6:void phex(const __FlashStringHelper*, const uint8_t*, uint8_t)	2	static
+wp3test.cpp:47:6:void setup()	76	static
+wp3test.cpp:117:6:void loop()	2	static
+wp3test.cpp:118:5:int main()	2	static

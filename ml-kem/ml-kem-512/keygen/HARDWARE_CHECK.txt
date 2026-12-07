@@ -1,0 +1,23 @@
+HARDWARE CHECK - ML-KEM-512 key generation on the UNO (2026-12-05)
+==================================================================
+So far tested ONLY in an emulator.
+
+Upload:  ML_KEM_512_KeyGen/ML_KEM_512_KeyGen.ino
+Serial Monitor: 9600
+
+Expect:
+  ek[0..7]: 4D950824EA67CEF0
+  H(ek): A40CEE75EF2579D6967434938EC07AEA908DA0071F2BF67055DB084CA0243099
+  Untouched RAM: about 90-125 B
+  NIST MATCH: PASS
+
+Time (a PREDICTION, not measured): about 4 s the first time (EEPROM is being
+written), about 1 s after pressing reset (same bytes, nothing to write).
+Please record BOTH times.
+
+NOTE: this overwrites EEPROM[0..831].
+
+RESULT (2026-12-05, real UNO): NIST MATCH: PASS, 982 ms, untouched RAM 131 B.
+ek[0..7] and H(ek) as expected. 982 ms equals the compute time alone, so the
+EEPROM most likely already held this key (the sketch had run once after upload).
+The time with all EEPROM bytes being written has NOT been observed.

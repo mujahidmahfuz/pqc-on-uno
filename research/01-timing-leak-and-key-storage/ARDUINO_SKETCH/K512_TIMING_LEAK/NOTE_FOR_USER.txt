@@ -1,0 +1,39 @@
+WHAT TO UPLOAD
+---------------
+Open K512_TIMING_LEAK.ino in the Arduino IDE (open THIS .ino, not any file
+from "claude work") with the UNO connected. Upload as usual. Open Serial
+Monitor at 9600 baud.
+
+WHAT THIS TESTS (two separate findings, see problem_faced.txt Problems
+NW-1 and NW-3 for the full writeup)
+---------------
+1. A timing leak in the original Method-5-style k512_kem_dec(): it does
+   extra work (an extra hash call) only when a submitted ciphertext is
+   REJECTED, not when it's accepted -- so timing the response tells an
+   attacker whether their tampered ciphertext was caught, which is exactly
+   what Kyber's CCA-security transform is supposed to hide. The sketch
+   times BOTH a valid and a tampered decrypt with this original function.
+
+2. A fixed, constant-time version (k512_kem_dec_ct) that always does the
+   same work either way. The sketch times both cases for this one too.
+
+   (Two other bugs found and fixed along the way -- unrelated to timing,
+   but needed just to get correct decryption at all on THIS specific
+   keypair/hardware -- see NW-2 and NW-3 in problem_faced.txt. Both fixes
+   are already included in this sketch's k512_kem.c.)
+
+WHAT TO CHECK / COPY BACK
+---------------
+Please copy back the ENTIRE Serial Monitor output. In particular:
+
+  - Do the two "K match" / "K differs" lines say PASS? (confirms the
+    crypto itself is correct on real hardware, not just the FO check)
+  - The "branchy dec, ct VALID" time vs "branchy dec, ct TAMPERED" time --
+    is there a visible gap (should be tens of ms, maybe more)?
+  - The "const-time dec" VALID vs TAMPERED times -- are they close to each
+    other (confirming the fix works)?
+  - The two ">>> gap:" lines it prints directly.
+
+If anything says FAIL, or the sketch hangs / resets in a loop, copy back
+whatever DID print before that happened -- that's useful information too,
+not just a clean pass.
