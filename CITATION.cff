@@ -3,12 +3,12 @@ message: "If you use this work, please cite it as below."
 title: "Post-Quantum Cryptography on the Arduino UNO R3 (2 KB RAM)"
 type: software
 authors:
-  - family-names: "[YOUR FAMILY NAME]"
-    given-names: "[YOUR GIVEN NAME]"
+  - family-names: "ISLAM MUJAHIDUL"
+    given-names: "MAHFUZ"
 version: "0.1.0"
 date-released: "2026-12-07"
 license: MIT
-repository-code: "https://github.com/[YOUR-GITHUB-USER]/pqc-on-uno"
+repository-code: "https://github.com/mujahidmahfuz/pqc-on-uno"
 keywords:
   - post-quantum cryptography
   - ML-KEM
